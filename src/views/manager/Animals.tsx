@@ -195,6 +195,7 @@ const statusToneMap: Record<AnimalOperationalStatus, "ok" | "saffron" | "warn" |
     "Vet Care": "warn",
     "Heat Hold": "danger",
     Recovering: "neutral",
+    "Under Audit": "warn",
   }
 
 const resizeImageFile = (file: File): Promise<string> => {
@@ -687,7 +688,6 @@ function getVetDetails(gosala: string, vets?: EmpanelledVet[]): AnimalVetInfo {
   const assignedVet =
     vets?.find(
       (v) =>
-        v.gosala?.toLowerCase() === gosala?.toLowerCase() ||
         v.assignedGosalas?.some(
           (gn) => gn.toLowerCase() === gosala?.toLowerCase(),
         ),
@@ -695,7 +695,7 @@ function getVetDetails(gosala: string, vets?: EmpanelledVet[]): AnimalVetInfo {
 
   if (assignedVet) {
     return {
-      doctorName: assignedVet.doctorName,
+      doctorName: assignedVet.name,
       qualification: assignedVet.qualification,
       regNo: assignedVet.regNo,
       clinic: assignedVet.clinic,
@@ -1032,7 +1032,6 @@ export default function Animals() {
     checkAnimalAvailability,
     updateAnimal,
     updateAnimalStatus,
-    updateAnimalWelfareConfig,
     bookings,
     vets,
     addVet,
@@ -1165,7 +1164,7 @@ export default function Animals() {
     setShowAddVetModal(true)
   }
 
-  const handleSaveVet = (e: React.FormEvent) => {
+  const handleSaveVet = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!vetName.trim()) return
 
@@ -1181,7 +1180,7 @@ export default function Animals() {
           : [vetAssignedGosala]
 
     if (editingVet) {
-      updateVet(editingVet.id, {
+      const saved = await updateVet(editingVet.id, {
         name: formattedName,
         qualification: vetQualification,
         regNo: vetRegNo,
@@ -1192,6 +1191,7 @@ export default function Animals() {
         emergency24x7: vetEmergency,
         assignedGosalas: finalAssignedGosalas,
       })
+      if (!saved) return
     } else {
       const newDoc: EmpanelledVet = {
         id: `VET-${Date.now().toString().slice(-4)}`,
@@ -1205,7 +1205,7 @@ export default function Animals() {
         emergency24x7: vetEmergency,
         assignedGosalas: finalAssignedGosalas,
       }
-      addVet(newDoc)
+      if (!await addVet(newDoc)) return
 
       // Auto-bind to Add Animal Step 2 form if it was in progress
       setAddVetDocName(newDoc.name)
@@ -1434,7 +1434,7 @@ export default function Animals() {
     }
   }
 
-  const handleSaveEditCow = (e: React.FormEvent) => {
+  const handleSaveEditCow = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!editingCow) return
     if (!editName.trim()) {
@@ -1499,7 +1499,7 @@ export default function Animals() {
       },
     }
 
-    updateAnimal(editingCow.name, patch)
+    if (!await updateAnimal(editingCow.id ?? editingCow.name, patch)) return
 
     if (selectedAnimal && selectedAnimal.name === editingCow.name) {
       setSelectedAnimal((prev) => (prev ? { ...prev, ...patch } : null))
@@ -1641,35 +1641,29 @@ export default function Animals() {
     setIsEditingVet(false)
   }
 
-  const handleSaveStatus = (e: React.FormEvent) => {
+  const handleSaveStatus = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!selectedAnimal) return
 
-    updateAnimalStatus(selectedAnimal.name, targetStatus, statusRemark)
-    updateAnimalWelfareConfig(selectedAnimal.name, {
+    const saved = await updateAnimalStatus(selectedAnimal.id ?? selectedAnimal.name, targetStatus, statusRemark, {
       maxDailyTrips: customDailyLimit,
       cooldownMinutes,
       maxRadiusKm: customRadius,
     })
 
-    notify(
-      `Welfare rules updated for ${selectedAnimal.name} (${targetStatus})`,
-      "ok",
-    )
-    setSelectedAnimal(null)
+    if (saved) setSelectedAnimal(null)
   }
 
-  const handleSaveVetDetails = (e: React.FormEvent) => {
+  const handleSaveVetDetails = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!selectedAnimal) return
 
-    updateAnimal(selectedAnimal.name, { vetInfo: vetForm })
+    if (!await updateAnimal(selectedAnimal.id ?? selectedAnimal.name, { vetInfo: vetForm })) return
     setSelectedAnimal((prev) => (prev ? { ...prev, vetInfo: vetForm } : null))
     setIsEditingVet(false)
-    notify(`Veterinary records updated for ${selectedAnimal.name}`, "ok")
   }
 
-  const handleAddAnimal = (e: React.FormEvent) => {
+  const handleAddAnimal = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!name.trim()) {
       notify("Please enter an animal name", "warn")
@@ -1733,7 +1727,7 @@ export default function Animals() {
       },
     }
 
-    addAnimal(newAnimal)
+    if (!await addAnimal(newAnimal)) return
 
     // Reset & close
     setName("")
@@ -5361,12 +5355,7 @@ export default function Animals() {
                         const reason =
                           rejectionReasonInput.trim() ||
                           "Photo evidence does not meet Super Admin standards"
-                        await verifyAnimal(reviewingAnimal.name, false, reason)
-                        notify({
-                          title: "Bovine Photo Audit Rejected",
-                          description: `${reviewingAnimal.name} marked as rejected (${reason}). Manager notified.`,
-                          tone: "alert",
-                        })
+                        if (!await verifyAnimal(reviewingAnimal.id || reviewingAnimal.name, false, reason)) return
                         setReviewingAnimal(null)
                         setShowRejectPrompt(false)
                         setRejectionReasonInput("")
@@ -5415,12 +5404,7 @@ export default function Animals() {
                   <button
                     type="button"
                     onClick={async () => {
-                      await verifyAnimal(reviewingAnimal.name, true)
-                      notify({
-                        title: "Bovine Certified & Admitted",
-                        description: `${reviewingAnimal.name} certified by Super Admin! Cattle is now active for devotee bookings.`,
-                        tone: "ok",
-                      })
+                      if (!await verifyAnimal(reviewingAnimal.id || reviewingAnimal.name, true)) return
                       setReviewingAnimal(null)
                     }}
                     className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-5 py-2 text-[12.5px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded transition-colors shadow-xs cursor-pointer"
@@ -5512,11 +5496,6 @@ export default function Animals() {
                           toggleSlotBlock(slotLockAnimal.name, slotLockDate, s)
                         }
                       })
-                      notify({
-                        title: "Slots Blocked",
-                        description: `All open slots for ${slotLockAnimal.name} on ${slotLockDate} locked for rest / custody.`,
-                        tone: "info",
-                      })
                     }}
                     className="flex-1 sm:flex-none text-[11px] px-2.5 py-1.5 rounded bg-amber-500/10 border border-amber-400 text-amber-800 font-medium hover:bg-amber-500/20 transition cursor-pointer flex items-center justify-center gap-1"
                   >
@@ -5536,11 +5515,6 @@ export default function Animals() {
                         if (check.status === "Blocked") {
                           toggleSlotBlock(slotLockAnimal.name, slotLockDate, s)
                         }
-                      })
-                      notify({
-                        title: "Slots Reopened",
-                        description: `All blocked slots for ${slotLockAnimal.name} on ${slotLockDate} reopened for devotees.`,
-                        tone: "ok",
                       })
                     }}
                     className="flex-1 sm:flex-none text-[11px] px-2.5 py-1.5 rounded bg-emerald-500/10 border border-emerald-400 text-emerald-800 font-medium hover:bg-emerald-500/20 transition cursor-pointer flex items-center justify-center gap-1"
@@ -5583,15 +5557,6 @@ export default function Animals() {
                               slotLockDate,
                               s,
                             )
-                            notify({
-                              title: isAvailable
-                                ? "Slot Blocked"
-                                : "Slot Reopened",
-                              description: isAvailable
-                                ? `Muhurat ${s} on ${slotLockDate} blocked for ${slotLockAnimal.name}.`
-                                : `Muhurat ${s} on ${slotLockDate} reopened for devotee booking.`,
-                              tone: isAvailable ? "info" : "ok",
-                            })
                           }
                         }}
                         className={`p-2.5 rounded-md border text-left flex items-center justify-between gap-2 transition cursor-pointer ${

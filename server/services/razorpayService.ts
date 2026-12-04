@@ -5,7 +5,8 @@ const HEX = /^[0-9a-f]+$/i
 
 export type PaymentInput = {
   paymentId: string; orderId: string; signature: string; customerId: string
-  quoteToken: string; amountPaise: number; holdId: string
+  quoteToken?: string; amountPaise: number; holdId?: string
+  purpose?: "BOOKING" | "WALLET_TOPUP"
 }
 export type RazorpayConfig = { keyId?: string; keySecret?: string; timeoutMs?: number; fetch?: typeof fetch }
 type Provider = { id?: unknown; order_id?: unknown; amount?: unknown; currency?: unknown; status?: unknown; captured?: unknown; notes?: Record<string, unknown> }
@@ -45,9 +46,10 @@ export async function verifyCapturedPayment(input: PaymentInput, options: Razorp
   const orderId = text(input?.orderId, "order")
   const signature = text(input?.signature, "signature")
   const customerId = text(input?.customerId, "customer")
-  const quoteToken = text(input?.quoteToken, "quote", 4096)
-  const holdId = text(input?.holdId, "hold")
+  const quoteToken = input?.quoteToken ? text(input.quoteToken, "quote", 4096) : undefined
+  const holdId = input?.holdId ? text(input.holdId, "hold") : undefined
   const amountPaise = amount(input?.amountPaise)
+  const purpose = input?.purpose
   const c = config(options)
   const expected = crypto.createHmac("sha256", c.keySecret).update(`${orderId}|${paymentId}`).digest("hex")
   if (!equalHex(signature, expected)) throw new Error("Invalid payment signature")
@@ -64,14 +66,16 @@ export async function verifyCapturedPayment(input: PaymentInput, options: Razorp
   if (payment.id !== paymentId || payment.order_id !== undefined && payment.order_id !== orderId || payment.captured !== true || payment.status !== "captured" || payment.currency !== "INR" || payment.amount !== amountPaise) throw new Error("Payment verification failed")
   if (order.id !== orderId || order.amount !== amountPaise || order.currency !== "INR" || order.status !== "paid") throw new Error("Order verification failed")
   const notes = order.notes ?? {}
-  if (notes.customerId !== customerId || notes.holdId !== holdId || notes.quoteDigest !== digest(quoteToken)) throw new Error("Order ownership verification failed")
+  if (notes.customerId !== customerId || (holdId && notes.holdId !== holdId) || (quoteToken && notes.quoteDigest !== digest(quoteToken))) throw new Error("Order ownership verification failed")
+  if (purpose && notes.purpose !== purpose) throw new Error("Payment order purpose does not match")
   return { paymentId, orderId, customerId, holdId, amountPaise }
 }
 
 export async function createPaymentOrder(input: Omit<PaymentInput, "paymentId" | "orderId" | "signature">, options: RazorpayConfig = {}) {
   const customerId = text(input?.customerId, "customer"); const quoteToken = text(input?.quoteToken, "quote"); const holdId = text(input?.holdId, "hold"); const amountPaise = amount(input?.amountPaise)
+  const purpose = input?.purpose
   try {
-    const order = await request("/orders", options, "POST", { amount: amountPaise, currency: "INR", notes: { customerId, holdId, quoteDigest: digest(quoteToken) } })
+    const order = await request("/orders", options, "POST", { amount: amountPaise, currency: "INR", notes: { customerId, holdId, quoteDigest: digest(quoteToken), ...(purpose ? { purpose } : {}) } })
     if (typeof order.id === "string" && order.id) {
       return { orderId: order.id, amountPaise, currency: "INR" }
     }

@@ -1,3 +1,6 @@
+import { prisma } from "../prisma.ts"
+import type { Tx } from "./ledgerService.ts"
+import { randomUUID } from "node:crypto"
 import fs from "fs"
 import path from "path"
 
@@ -296,52 +299,23 @@ const BASELINE_INDIAN_HUBS: OperationalHub[] = [
   },
 ]
 
-// In-memory cache for custom hubs loaded from disk
-let customHubsCache: OperationalHub[] = []
-let isLoaded = false
-
-function ensureCustomHubsLoaded() {
-  if (isLoaded) return
-  try {
-    if (fs.existsSync(CUSTOM_HUBS_FILE)) {
-      const raw = fs.readFileSync(CUSTOM_HUBS_FILE, "utf-8")
-      const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed)) {
-        customHubsCache = parsed
-      }
-    }
-  } catch (err) {
-    console.warn("[HubService] Could not read custom_hubs.json:", err)
-    customHubsCache = []
-  } finally {
-    isLoaded = true
-  }
+function hubKey(hub: Pick<OperationalHub, "state" | "city" | "name">) {
+  return [hub.state, hub.city, hub.name].map((part) => part.trim().toLowerCase()).join("::")
 }
 
-function persistCustomHubs() {
-  try {
-    const dir = path.dirname(CUSTOM_HUBS_FILE)
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true })
-    }
-    fs.writeFileSync(CUSTOM_HUBS_FILE, JSON.stringify(customHubsCache, null, 2), "utf-8")
-  } catch (err) {
-    console.error("[HubService] Failed to write custom_hubs.json:", err)
-  }
-}
-
-/**
- * Returns all active operational hubs (Baseline + Custom registered hubs)
- */
-export function getAllOperationalHubs(): OperationalHub[] {
-  ensureCustomHubsLoaded()
-  return [...BASELINE_INDIAN_HUBS, ...customHubsCache]
+export async function getAllOperationalHubs(db: Tx = prisma): Promise<OperationalHub[]> {
+  const records = await db.operationalHubRecord.findMany()
+  const stored = records.map((row) => ({ ...(row.data as unknown as OperationalHub), id: row.id }))
+  const legacy: OperationalHub[] = fs.existsSync(CUSTOM_HUBS_FILE) ? JSON.parse(fs.readFileSync(CUSTOM_HUBS_FILE, "utf8")) : []
+  const combined = new Map([...BASELINE_INDIAN_HUBS, ...legacy].map((hub) => [hubKey(hub), hub]))
+  for (const hub of stored) combined.set(hubKey(hub), hub)
+  return [...combined.values()]
 }
 
 /**
  * Register a new dynamic operational hub
  */
-export function createOperationalHub(payload: {
+export async function createOperationalHub(payload: {
   state: string
   city: string
   name: string
@@ -350,8 +324,7 @@ export function createOperationalHub(payload: {
   lng: number
   defaultMaxRadiusKm?: number
   pincodePrefixes?: string[]
-}): OperationalHub {
-  ensureCustomHubsLoaded()
+}): Promise<OperationalHub> {
 
   const cleanState = (payload.state || "").trim()
   const cleanCity = (payload.city || "").trim()
@@ -386,9 +359,8 @@ export function createOperationalHub(payload: {
     zone = "East"
   }
 
-  const slug = `${cleanCity.toLowerCase().replace(/[^a-z0-9]/g, "")}-${Date.now().toString(36)}`
   const newHub: OperationalHub = {
-    id: `hub-custom-${slug}`,
+    id: `hub-custom-${randomUUID()}`,
     state: cleanState,
     city: cleanCity,
     name: cleanName,
@@ -401,9 +373,12 @@ export function createOperationalHub(payload: {
     createdAt: new Date().toISOString(),
   }
 
-  customHubsCache.push(newHub)
-  persistCustomHubs()
-  return newHub
+  const row = await prisma.operationalHubRecord.upsert({
+    where: { key: hubKey(newHub) },
+    update: {},
+    create: { id: newHub.id, key: hubKey(newHub), data: JSON.parse(JSON.stringify(newHub)) },
+  })
+  return { ...(row.data as unknown as OperationalHub), id: row.id }
 }
 
 /**
@@ -426,11 +401,12 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
 /**
  * Fast lookup to find closest operational hub from given coordinates
  */
-export function findNearestOperationalHub(
+export async function findNearestOperationalHub(
   lat: number,
-  lng: number
-): { hub: OperationalHub; distanceKm: number } {
-  const allHubs = getAllOperationalHubs()
+  lng: number,
+  hubs?: OperationalHub[],
+): Promise<{ hub: OperationalHub; distanceKm: number }> {
+  const allHubs = hubs ?? await getAllOperationalHubs()
   let closest = allHubs[0]
   let minDist = Infinity
 

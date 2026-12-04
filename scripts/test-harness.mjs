@@ -2,7 +2,6 @@ import { prisma } from "../server/prisma.ts"
 import { handleApiRequest } from "../server/router.ts"
 import { signJwt, verifyJwt, JWT_SECRET } from "../server/auth/jwt.ts"
 import { hashPassword, verifyPassword } from "../server/auth/password.ts"
-import { getGosalaMeta, saveGosalaMeta, deleteGosalaMeta } from "../server/gosalaMeta.ts"
 import crypto from "node:crypto"
 
 /**
@@ -251,23 +250,50 @@ export class TestHarness {
         address,
         contactPhone: overrides.contactPhone || "+91 98000 00000",
         contactEmail: adminUser.email || "trust@gomaa.in",
+        adminId: adminUser.id,
         latitude: overrides.latitude || 17.385,
         longitude: overrides.longitude || 78.486,
         isActive: true,
       },
     })
 
-    saveGosalaMeta(gosala.id, gosala.name, {
+    const metadata = {
       governingAdminEmail: adminUser.email,
       governingAdminName: adminUser.name,
       adminId: adminUser.id,
       adminName: adminUser.name,
       governingAdminRole: this.mapDbRoleToFrontend(adminUser.role),
       ...overrides.meta,
-    })
+    }
+    await prisma.gosala.update({ where: { id: gosala.id }, data: { metadata } })
 
     this.createdGosalaIds.add(gosala.id)
-    return { ...gosala, ...getGosalaMeta(gosala.id, gosala.name) }
+    return { ...gosala, ...metadata }
+  }
+
+  async createBookableService() {
+    await prisma.masterPricingConfig.upsert({ where: { id: 1 }, update: {}, create: { id: 1 } })
+    const admin = await this.provisionEphemeralUser('admin')
+    const gosala = await this.createDynamicGaushala(admin)
+    const animal = await this.createDynamicAnimal(gosala.id)
+    return { gosala, animal }
+  }
+
+  async getBookingQuote(service, customerHeaders, customerName) {
+    const { gosala, animal } = service
+    const selection = { gosala: gosala.name, gosalaId: gosala.id, animalId: animal.id, durationMin: 60 }
+    const quote = await handleApiRequest('POST', '/api/pricing/calculate', JSON.stringify({
+      ...selection, animal: animal.id, destinationLat: 17.385, destinationLng: 78.45,
+    }), customerHeaders)
+    const q = quote.body
+    const booking = {
+      ...selection, id: `GMA-QA-${crypto.randomUUID()}`, customer: customerName, animal: animal.name,
+      distanceKm: q.distanceKm, total: q.total, base: q.base, extraTime: q.extraTime, transport: q.transport,
+      addons: q.addons, tax: q.tax, taxPct: q.taxPct, discount: q.discount, commissionPct: q.commissionPct,
+      commissionSnapshot: q.commission, freeKmSnapshot: q.freeKmSnapshot, perKmSnapshot: q.perKmSnapshot,
+      extraUnitRateSnapshot: q.extraUnitRateSnapshot,
+    }
+    return { quote, booking }
   }
 
   /**
@@ -347,7 +373,6 @@ export class TestHarness {
       try {
         const g = await prisma.gosala.findUnique({ where: { id: gid } })
         if (g) {
-          deleteGosalaMeta(g.id, g.name)
           await prisma.temporarySlotHold.deleteMany({
             where: { animal: { gosalaId: gid } },
           })

@@ -49,7 +49,7 @@ function getCacheKey(lat: number, lng: number): string {
 export async function reverseGeocodeCoords(
   lat: number,
   lng: number,
-): Promise<{ address: string city: string state: string }> {
+): Promise<{ address: string; city: string; state: string }> {
   const key = getCacheKey(lat, lng)
   if (geocodeCache.has(key)) {
     return geocodeCache.get(key)!
@@ -156,44 +156,30 @@ export async function getIpLocationFallback(): Promise<{
   if (ipLocationPromise) return ipLocationPromise
   ipLocationPromise = (async () => {
     try {
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 4000)
-
-      const res = await fetch("https://ipwho.is/", {
-        signal: controller.signal,
-      })
-      clearTimeout(timeout)
-
+      const res = await fetch("https://ipwho.is/", { signal: AbortSignal.timeout(4000) })
       if (res.ok) {
         const data = await res.json()
-        if (data.success && data.latitude && data.longitude) {
-          const lat = data.latitude
-          const lng = data.longitude
+        if (data.success && Number.isFinite(data.latitude) && Number.isFinite(data.longitude)) {
           const city = data.city || "Hyderabad"
           const state = data.region || "Telangana"
-          const address = `${city}, ${state}, India`
-          return { lat, lng, city, state, address }
+          return { lat: data.latitude, lng: data.longitude, city, state, address: `${city}, ${state}, India` }
         }
       }
-    } catch (err) {
-      // Secondary fallback
-      try {
-        const res2 = await fetch("https://freeipapi.com/api/json")
-        if (res2.ok) {
-          const data2 = await res2.json()
-          if (data2.latitude && data2.longitude) {
-            return {
-              lat: data2.latitude,
-              lng: data2.longitude,
-              city: data2.cityName || "Hyderabad",
-              state: data2.regionName || "Telangana",
-              address: `${data2.cityName}, ${data2.regionName}, India`,
-            }
-          }
+    } catch {
+      // A timeout and an HTTP error both fall through to the secondary provider.
+    }
+    try {
+      const res = await fetch("https://freeipapi.com/api/json", { signal: AbortSignal.timeout(4000) })
+      if (res.ok) {
+        const data = await res.json()
+        if (Number.isFinite(data.latitude) && Number.isFinite(data.longitude)) {
+          const city = data.cityName || "Hyderabad"
+          const state = data.regionName || "Telangana"
+          return { lat: data.latitude, lng: data.longitude, city, state, address: `${city}, ${state}, India` }
         }
-      } catch (e) {
-        console.warn("IP Geolocation fallbacks failed:", e)
       }
+    } catch {
+      // The caller can still use the offline location or manual selection.
     }
     return null
   })()

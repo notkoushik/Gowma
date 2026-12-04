@@ -34,7 +34,6 @@ import { useStore } from "../store/store"
 import { Skeleton } from "../components/common/Skeleton"
 import LiveTripMap from "../components/LiveTripMap"
 import { useRealtime } from "../hooks/useRealtime"
-import { api } from "../services/api"
 
 function toTrip(b: Booking): Trip {
   const idStr = String(b.id || "0000")
@@ -273,14 +272,12 @@ function TripDetail({
   onBack,
   onAdvance,
   onVerifyOtp,
-  onResetStage,
 }: {
   trip: Trip
   driverName?: string
   onBack: () => void
   onAdvance: () => void
   onVerifyOtp?: (otp: string) => Promise<boolean>
-  onResetStage: (stage: number) => void
 }) {
   const [showOtpModal, setShowOtpModal] = useState(false)
   const done = trip.stageIndex >= tripStages.length - 1
@@ -467,7 +464,7 @@ function TripDetail({
   )
 }
 
-function TripRow({ trip, onOpen }: { trip: Trip onOpen: () => void }) {
+function TripRow({ trip, onOpen }: { trip: Trip; onOpen: () => void }) {
   const done = trip.stageIndex >= tripStages.length - 1
   const active = trip.stageIndex >= 1 && !done
   return (
@@ -503,7 +500,7 @@ function TripRow({ trip, onOpen }: { trip: Trip onOpen: () => void }) {
 class DriverErrorBoundary extends Component<{
   children: ReactNode
   onSignOut: () => void
-}, { hasError: boolean errorMsg: string }> {
+}, { hasError: boolean; errorMsg: string }> {
   state = { hasError: false, errorMsg: "" }
 
   static getDerivedStateFromError(error: Error) {
@@ -593,11 +590,7 @@ function DriverAppContent({ onSignOut }: { onSignOut: () => void }) {
 
   // Incoming trips awaiting pilot assignment
   const unacceptedTrips = (bookings || []).filter(
-    (b) =>
-      (!b.driver || b.driverStage === 0) &&
-      (b.status === "Confirmed" ||
-        b.status === "Admin Review" ||
-        b.status === "Payment Verified"),
+    (b) => !b.driver && b.status === "Confirmed",
   )
 
   const open =
@@ -624,19 +617,6 @@ function DriverAppContent({ onSignOut }: { onSignOut: () => void }) {
     } catch (e: any) {
       notify(e.message || "Failed to verify OTP", "err")
       return false
-    }
-  }
-
-  const handleResetStage = async (stage: number) => {
-    if (!open) return
-    try {
-      await api.setTripStage(open.bookingId, stage)
-      notify(
-        `Trip reset to Stage ${stage}: ${tripStages[stage]} (Live Demo Active)`,
-        "ok",
-      )
-    } catch (e: any) {
-      notify(e.message || "Failed to set trip stage", "err")
     }
   }
 
@@ -694,7 +674,6 @@ function DriverAppContent({ onSignOut }: { onSignOut: () => void }) {
               onBack={() => setOpenId(null)}
               onAdvance={() => advance(open.bookingId)}
               onVerifyOtp={handleVerifyOtp}
-              onResetStage={handleResetStage}
             />
           ) : (
             <div className="p-4 space-y-5">
@@ -799,9 +778,9 @@ function DriverAppContent({ onSignOut }: { onSignOut: () => void }) {
                   </div>
 
                   <button
-                    onClick={() => {
-                      assignDriver(unacceptedTrips[0].id, driverName)
-                      setOpenId(unacceptedTrips[0].id)
+                    onClick={async () => {
+                      const id = unacceptedTrips[0].id
+                      if (await assignDriver(id, driverName)) setOpenId(id)
                     }}
                     className="w-full py-2.5 px-4 rounded bg-forest hover:bg-forest/90 text-white font-semibold text-[13px] transition shadow-xs flex items-center justify-center gap-2 cursor-pointer"
                   >

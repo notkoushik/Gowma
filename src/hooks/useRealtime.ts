@@ -31,6 +31,7 @@ export function useRealtime(options: UseRealtimeOptions = {}) {
     refreshGosalas,
     activeProfile,
     authUser,
+    authToken,
   } = useStore()
   const [isConnected, setIsConnected] = useState(wsClient.isConnected)
   const [lastGpsTick, setLastGpsTick] = useState<GpsTickPayload | null>(null)
@@ -67,6 +68,7 @@ export function useRealtime(options: UseRealtimeOptions = {}) {
     // Do not open any realtime channel for Super Admin. This prevents map/GPS
     // fan-out and keeps governance views independent from telemetry load.
     if (currentRole === "super_admin") return
+    if (!authToken) return
 
     // Other roles may listen for catalog synchronization.
     subs.add("channel:animals")
@@ -115,7 +117,7 @@ export function useRealtime(options: UseRealtimeOptions = {}) {
     // Listen to Stage Changes
     const unStage = wsClient.on(
       "STAGE_CHANGED",
-      (data: { bookingId: string stage: number status?: any }) => {
+      (data: { bookingId: string; stage: number; status?: any }) => {
         if (data.bookingId && patchBookingFromWs) {
           patchBookingFromWs({
             id: data.bookingId,
@@ -157,6 +159,7 @@ export function useRealtime(options: UseRealtimeOptions = {}) {
     currentRole,
     gosalaName,
     channels.join(","),
+    authToken,
     refreshAnimals,
     refreshGosalas,
   ])

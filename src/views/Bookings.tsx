@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   UserCheck,
   AlertTriangle,
+  AlertCircle,
   User,
   Phone,
   Mail,
@@ -18,7 +19,7 @@ import {
   Receipt,
 } from "lucide-react"
 import { drivers, inr, type Booking, type BookingStatus } from "../data/mock"
-import { useStore, useToast } from "../store/store"
+import { useStore } from "../store/store"
 import { Skeleton, TableRowSkeleton } from "../components/common/Skeleton"
 import { Eyebrow, Panel, StatusPill, Tag } from "../lib/ui"
 import CustomerDetailsModal from "../components/CustomerDetailsModal"
@@ -85,6 +86,7 @@ function Drawer({
   onActingManagerDecide,
   onAssign,
   onOpenCustomerModal,
+  onOpenInvoiceModal,
 }: {
   booking: Booking
   onClose: () => void
@@ -261,8 +263,8 @@ function Drawer({
                   mono
                 />
                 <Row
-                  label="Handover Security OTP"
-                  value={b.handoverOtp || "4819"}
+                  label="Handover"
+                  value={b.handoverOtpVerified ? "Verified" : "Pending"}
                   mono
                 />
               </div>
@@ -553,7 +555,6 @@ export default function Bookings() {
     users = [],
     isLoading,
   } = useStore()
-  const { notify } = useToast()
   const activeAdminName = authUser?.name || profiles?.admin?.name || ""
   const [filter, setFilter] = useState<typeof filters[number]>("All")
   const [gosalaFilter, setGosalaFilter] = useState<string>("All")
@@ -625,12 +626,6 @@ export default function Bookings() {
       remark || "Feasibility verified by Admin as Acting Custodian",
       `${activeAdminName} (Acting Manager)`,
       undefined,
-    )
-    notify(
-      confirm
-        ? `Feasibility confirmed as Acting Manager for ${b.id} · Now in Admin Review for final confirmation`
-        : `Feasibility rejected as Acting Manager for ${b.id}`,
-      confirm ? "ok" : "danger",
     )
   }
 

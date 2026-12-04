@@ -609,7 +609,7 @@ export default function Gaushalas({
       const myId = authUser?.userId || (authUser as any)?.id
       const myAllowedIds = new Set(authUser?.gosalaIds || [])
       const myAllowedNames = new Set(
-        (authUser?.gosalaNames || []).map((n) => n.toLowerCase().trim()),
+        (authUser?.gosalaNames || []).map((n: string) => n.toLowerCase().trim()),
       )
 
       return gosalas.filter((g) => {
@@ -689,7 +689,7 @@ export default function Gaushalas({
   const [newMgrName, setNewMgrName] = useState("")
   const [newMgrPhone, setNewMgrPhone] = useState("+91 98200 44120")
   const [newMgrEmail, setNewMgrEmail] = useState("")
-  const [newMgrPassword, setNewMgrPassword] = useState("Mgr@Gomaa2026!")
+  const [newMgrPassword, setNewMgrPassword] = useState("")
   const [formCapacity, setFormCapacity] = useState("40")
   const [formYear, setFormYear] = useState("2024")
   const [formStatus, setFormStatus] = useState<GosalaStatus>("Active")
@@ -796,7 +796,7 @@ export default function Gaushalas({
     setNewMgrName("")
     setNewMgrPhone("+91 98200 44120")
     setNewMgrEmail("")
-    setNewMgrPassword("Mgr@Gomaa2026!")
+    setNewMgrPassword("")
     setFormCapacity("45")
     setFormYear(String(new Date().getFullYear()))
     setFormStatus("Active")
@@ -897,7 +897,7 @@ export default function Gaushalas({
     setNewMgrName("")
     setNewMgrPhone("+91 98200 44120")
     setNewMgrEmail("")
-    setNewMgrPassword("Mgr@Gomaa2026!")
+    setNewMgrPassword("")
 
     setFormCapacity(String(g.capacity || 40))
     setFormYear(g.establishedYear || "2018")
@@ -941,19 +941,16 @@ export default function Gaushalas({
     setShowQuickPhotoModal(true)
   }
 
-  const handleSaveQuickPhoto = () => {
+  const handleSaveQuickPhoto = async () => {
     if (photoEditingGosala) {
       const finalCover = quickPhotos.includes(quickPhotoValue)
         ? quickPhotoValue
         : quickPhotos[0] || quickPhotoValue
-      updateGosala(photoEditingGosala.id, {
+      const saved = await updateGosala(photoEditingGosala.id, {
         photo: finalCover,
         photos: quickPhotos,
       })
-      notify(
-        `Saved ${quickPhotos.length} premise photographs for "${photoEditingGosala.name}"`,
-        "ok",
-      )
+      if (!saved) return
     }
     setShowQuickPhotoModal(false)
     setPhotoEditingGosala(null)
@@ -965,7 +962,7 @@ export default function Gaushalas({
     )
   }
 
-  const handleSaveGosala = (e: React.FormEvent) => {
+  const handleSaveGosala = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!formName.trim()) {
       notify("Please provide a Gaushala name", "warn")
@@ -995,6 +992,10 @@ export default function Gaushalas({
         notify("Please provide the new manager's full name", "warn")
         return
       }
+      if (newMgrPassword.trim().length < 8) {
+        notify("Set an initial password with at least 8 characters", "warn")
+        return
+      }
       effectiveManagerName = newMgrName.trim()
       effectiveCaretaker = newMgrName.trim()
       newManagerPayload = {
@@ -1003,7 +1004,7 @@ export default function Gaushalas({
         email:
           newMgrEmail.trim() ||
           `${newMgrName.toLowerCase().replace(/[^a-z0-9]/g, ".")}@gomaa.in`,
-        password: newMgrPassword.trim() || "Mgr@Gomaa2026!",
+        password: newMgrPassword.trim(),
       }
     } else {
       // "existing"
@@ -1019,7 +1020,7 @@ export default function Gaushalas({
     }
 
     if (editingGosala) {
-      updateGosala(editingGosala.id, {
+      const saved = await updateGosala(editingGosala.id, {
         name: formName.trim(),
         trustRegistrationNo: formRegNo.trim(),
         region: regionToSave,
@@ -1067,14 +1068,15 @@ export default function Gaushalas({
             }
           : {}),
       })
-      if (
+      if (!saved) return
+      if (editingGosala && (
         selectedGosalaId === editingGosala.id ||
         selectedGosalaId === editingGosala.name
-      ) {
+      )) {
         setSelectedGosalaId(editingGosala.id)
       }
     } else {
-      addGosala({
+      const saved = await addGosala({
         name: formName.trim(),
         trustRegistrationNo: formRegNo.trim(),
         region: regionToSave,
@@ -1149,12 +1151,7 @@ export default function Gaushalas({
             }
           : {}),
       })
-      if (
-        selectedGosalaId === editingGosala.id ||
-        selectedGosalaId === editingGosala.name
-      ) {
-        setSelectedGosalaId(editingGosala.id)
-      }
+      if (!saved) return
     }
 
     setShowAddModal(false)
@@ -2610,9 +2607,10 @@ export default function Gaushalas({
                                 </label>
                                 <input
                                   type="text"
+                                  required
                                   value={newMgrPassword}
                                   onChange={(e) => setNewMgrPassword(e.target.value)}
-                                  placeholder="Mgr@Gomaa2026!"
+                                  placeholder="Set an initial password"
                                   className="w-full bg-paper border border-line rounded-md px-3 py-2 text-[13px] text-ink font-mono outline-none focus:border-forest transition"
                                 />
                               </div>

@@ -1,5 +1,5 @@
 import { prisma } from "../prisma.ts"
-import { getUserWallet, postEntry, runLedgerTx } from "./ledgerService.ts"
+import { getUserWallet, LedgerError, postEntry, runLedgerTx, type Tx } from "./ledgerService.ts"
 
 export type WalletBalanceResponse = {
   walletId: string
@@ -107,7 +107,7 @@ export async function creditWallet(input: WalletMutationInput) {
  * Debits a user's wallet with one guarded update, so concurrent debits cannot overspend
  * and the balance can never go negative.
  */
-export async function debitWallet(input: WalletMutationInput) {
+export async function debitWallet(input: WalletMutationInput, transaction?: Tx) {
   const { userId, purpose, referenceId, idempotencyKey, description, metadata } = input
   const amountPaise = BigInt(input.amountPaise)
   if (amountPaise <= 0n) throw new Error("Debit amount must be greater than zero")
@@ -115,9 +115,9 @@ export async function debitWallet(input: WalletMutationInput) {
     throw new Error("A unique idempotencyKey is required for wallet mutations")
   }
 
-  return await runLedgerTx(async (tx) => {
+  const debit = async (tx: Tx) => {
     const wallet = await tx.wallet.findUnique({ where: { userId } })
-    if (!wallet) throw new Error("Wallet not found. Top-up required before debiting.")
+    if (!wallet) throw new LedgerError("Wallet not found. Top-up required before debiting.", "INSUFFICIENT_FUNDS")
     const entry = await postEntry(tx, {
       walletId: wallet.id,
       type: "DEBIT",
@@ -139,7 +139,8 @@ export async function debitWallet(input: WalletMutationInput) {
       balanceAfter: entry.balanceAfter.toString(),
       balanceRupees: Number(entry.balanceAfter) / 100,
     }
-  })
+  }
+  return transaction ? debit(transaction) : runLedgerTx(debit)
 }
 
 /**

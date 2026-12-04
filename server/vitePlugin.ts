@@ -1,10 +1,16 @@
-import type { Plugin } from "vite"
+import { loadEnv, type Plugin } from "vite"
 
 export function gOMAABackendPlugin(): Plugin {
   return {
     name: "gomaa-backend-api",
     apply: "serve",
     async configureServer(server) {
+      const { mode, envDir } = server.config
+      if (envDir) {
+        for (const [key, value] of Object.entries(loadEnv(mode, envDir, ""))) {
+          process.env[key] ??= value
+        }
+      }
       const { handleApiRequest } = await import("./router.ts")
       const { setupWebSocketServer } = await import("./ws/server.ts")
 

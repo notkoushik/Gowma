@@ -129,7 +129,7 @@ export default function Availability() {
     check: ReturnType<typeof checkAnimalAvailability>
     booking?: Booking
   } | null>(null)
-  const [hoverPos, setHoverPos] = useState<{ top: number left: number }>({
+  const [hoverPos, setHoverPos] = useState<{ top: number; left: number }>({
     top: 0,
     left: 0,
   })

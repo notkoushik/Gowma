@@ -67,7 +67,7 @@ export function resolveGosalaDetail(
   storeGosalas: any[],
   storeAnimals: Animal[] = [],
   storeVets: EmpanelledVet[] = [],
-  customerCoords?: { lat: number lng: number } | null,
+  customerCoords?: { lat: number; lng: number } | null,
   overrideDistanceKm?: number,
 ): GosalaDetail | null {
   const found = storeGosalas.find(
@@ -250,7 +250,7 @@ export function resolveGosalaDetail(
   }
 }
 
-function StarRow({ rating, size = 13 }: { rating: number size?: number }) {
+function StarRow({ rating, size = 13 }: { rating: number; size?: number }) {
   return (
     <span className="inline-flex items-center gap-0.5">
       {[1, 2, 3, 4, 5].map((i) => (
@@ -268,7 +268,7 @@ function StarRow({ rating, size = 13 }: { rating: number size?: number }) {
   )
 }
 
-function CertBadge({ label, issuer }: { label: string issuer: string }) {
+function CertBadge({ label, issuer }: { label: string; issuer: string }) {
   return (
     <div className="flex items-start gap-3 rounded-lg border border-ok/30 bg-ok-soft/50 p-3 shadow-2xs">
       <CheckCircle2 size={16} className="text-ok shrink-0 mt-0.5" />

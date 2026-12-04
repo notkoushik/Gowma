@@ -1,6 +1,6 @@
 // server/prisma.ts
 import { PrismaClient } from "@prisma/client";
-var dbUrl = process.env.POSTGRES_PRISMA_URL || process.env.STORAGE_POSTGRES_PRISMA_URL || process.env.DATABASE_PRISMA_URL || process.env.DATABASE_URL || process.env.POSTGRES_URL || "";
+var dbUrl = process.env.POSTGRES_PRISMA_URL || process.env.STORAGE_POSTGRES_PRISMA_URL || process.env.DATABASE_PRISMA_URL || process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.DATABASE_PRISMA_DATABASE_URL || process.env.DATABASE_POSTGRES_URL || "";
 var isServerless = Boolean(
   process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY || process.env.NODE_ENV === "production"
 );
@@ -33,6 +33,34 @@ var prisma = new Proxy({}, {
   }
 });
 
+// server/auth/authorization.ts
+var normalize = (value) => String(value ?? "").trim().toLowerCase();
+var values = (items) => Array.isArray(items) ? items.map(normalize).filter(Boolean) : [];
+function getAllowedGosalaIds(user) {
+  return Array.from(/* @__PURE__ */ new Set([...values(user.gosalaIds), ...values(user.gosalaNames)]));
+}
+function hasGosalaScope(user, resource) {
+  const allowed = new Set(getAllowedGosalaIds(user));
+  if (!allowed.size) return false;
+  return [resource.id, resource.gosalaId, resource.name, resource.gosala].map(normalize).some((value) => value !== "" && allowed.has(value));
+}
+function canAccessBooking(user, booking) {
+  if (user.role === "super_admin") return true;
+  if (user.role === "customer") return normalize(booking.customerId) !== "" && normalize(booking.customerId) === normalize(user.userId);
+  if (user.role === "driver") return normalize(booking.driverId) !== "" && normalize(booking.driverId) === normalize(user.userId);
+  if (user.role === "admin" || user.role === "manager") return hasGosalaScope(user, booking);
+  return false;
+}
+function canUseLiveTracking(user) {
+  return user.role !== "super_admin" && (user.role === "admin" || user.role === "manager" || user.role === "customer" || user.role === "driver");
+}
+function canSubscribeTracking(user, booking) {
+  return canUseLiveTracking(user) && canAccessBooking(user, booking);
+}
+function canPublishTelemetry(user, booking) {
+  return user.role === "driver" && canAccessBooking(user, booking);
+}
+
 // server/ws/hub.ts
 var WebSocketHub = class {
   clients = /* @__PURE__ */ new Map();
@@ -46,16 +74,12 @@ var WebSocketHub = class {
     ws.on("pong", () => {
       this.isAliveMap.set(ws, true);
     });
+    let pending2 = Promise.resolve();
     ws.on("message", (raw) => {
-      try {
-        const msg = JSON.parse(raw.toString("utf-8"));
-        this.handleMessage(ws, msg);
-      } catch (err) {
-        this.send(ws, {
-          event: "ERROR",
-          data: { message: "Invalid JSON frame received", error: err.message }
-        });
-      }
+      pending2 = pending2.then(async () => {
+        if (!this.identities.has(ws)) return;
+        await this.handleMessage(ws, JSON.parse(raw.toString("utf-8")));
+      }).catch(() => this.send(ws, { event: "ERROR", data: { message: "Could not process realtime request" } }));
     });
     ws.on("close", () => {
       this.unregister(ws);
@@ -78,18 +102,15 @@ var WebSocketHub = class {
     this.clients.delete(ws);
     this.identities.delete(ws);
   }
-  subscribe(ws, channel) {
+  async subscribe(ws, channel) {
     if (!channel || typeof channel !== "string") return;
     const identity = this.identities.get(ws);
-    if (!identity || !this.canAccessChannel(identity, channel)) {
+    if (!identity || !await this.canAccessChannel(identity, channel)) {
       this.send(ws, { event: "ERROR", data: { message: "Unauthorized channel" } });
       return;
     }
-    let clientSubs = this.clients.get(ws);
-    if (!clientSubs) {
-      clientSubs = /* @__PURE__ */ new Set();
-      this.clients.set(ws, clientSubs);
-    }
+    const clientSubs = this.clients.get(ws);
+    if (!clientSubs) return;
     clientSubs.add(channel);
     let chSet = this.channels.get(channel);
     if (!chSet) {
@@ -135,19 +156,19 @@ var WebSocketHub = class {
       }
     }
   }
-  handleMessage(ws, msg) {
+  async handleMessage(ws, msg) {
     switch (msg.action) {
       case "PING":
         this.send(ws, { event: "PONG", data: { timestamp: Date.now() } });
         break;
       case "SUBSCRIBE":
-        if (msg.channel) this.subscribe(ws, msg.channel);
+        if (msg.channel) await this.subscribe(ws, msg.channel);
         break;
       case "UNSUBSCRIBE":
         if (msg.channel) this.unsubscribe(ws, msg.channel);
         break;
       case "DRIVER_TELEMETRY":
-        if (msg.channel && msg.payload && this.canPublishTelemetry(ws, msg.channel, msg.payload)) {
+        if (msg.channel && msg.payload && await this.canPublishTelemetry(ws, msg.channel, msg.payload)) {
           this.broadcastToChannel(msg.channel, "GPS_TICK", msg.payload);
         }
         break;
@@ -158,19 +179,32 @@ var WebSocketHub = class {
         });
     }
   }
-  canAccessChannel(identity, channel) {
+  bookingForChannel(channel) {
+    return prisma.booking.findUnique({
+      where: { id: channel.slice("channel:booking:".length) },
+      select: { gosalaId: true, customerId: true, driverId: true }
+    });
+  }
+  async canAccessChannel(identity, channel) {
     if (identity.role === "super_admin") return false;
-    if (identity.role === "admin") return channel === "channel:admin" || channel.startsWith("channel:booking:");
-    if (identity.role === "manager") {
-      return identity.gosalaNames.some((name) => channel === `channel:gosala:${name}`) || channel.startsWith("channel:booking:");
+    if (channel.startsWith("channel:booking:")) {
+      const booking = await this.bookingForChannel(channel);
+      return !!booking && canSubscribeTracking(identity, booking);
     }
-    if (identity.role === "driver") return channel.startsWith("channel:booking:") || channel === `channel:driver:${identity.name}`;
-    if (identity.role === "customer") return channel.startsWith("channel:booking:");
+    if (channel === "channel:animals") return true;
+    if (identity.role === "admin") return channel === "channel:admin";
+    if (identity.role === "manager") {
+      return identity.gosalaNames.some((name) => channel === `channel:gosala:${name}`);
+    }
+    if (identity.role === "driver") return channel === `channel:driver:${identity.name}`;
     return false;
   }
-  canPublishTelemetry(ws, channel, payload) {
+  async canPublishTelemetry(ws, channel, payload) {
     const identity = this.identities.get(ws);
-    return !!identity && (identity.role === "driver" || identity.role === "admin" || identity.role === "super_admin" || identity.role === "manager") && this.clients.get(ws)?.has(channel) === true && typeof payload.lat === "number" && typeof payload.lng === "number" && payload.lat >= -90 && payload.lat <= 90 && payload.lng >= -180 && payload.lng <= 180;
+    if (identity?.role !== "driver" || !channel.startsWith("channel:booking:") || !this.clients.get(ws)?.has(channel)) return false;
+    if (!Number.isFinite(payload.lat) || !Number.isFinite(payload.lng) || Math.abs(payload.lat) > 90 || Math.abs(payload.lng) > 180) return false;
+    const booking = await this.bookingForChannel(channel);
+    return !!booking && canPublishTelemetry(identity, booking);
   }
   send(ws, msg) {
     if (ws.readyState === ws.OPEN) {
@@ -204,6 +238,11 @@ var wsHub = new WebSocketHub();
 // server/gosalaMeta.ts
 var metaStore = {};
 var isInitialized = false;
+function sanitizeGosalaMeta(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const { newManager, password, metadata, ...details } = value;
+  return details;
+}
 async function initMetaStore() {
   if (isInitialized) return;
   try {
@@ -212,8 +251,9 @@ async function initMetaStore() {
     });
     for (const g of gosalas) {
       if (g.metadata && typeof g.metadata === "object") {
-        if (g.id) metaStore[g.id] = g.metadata;
-        if (g.name) metaStore[g.name.trim().toLowerCase()] = g.metadata;
+        const details = sanitizeGosalaMeta(g.metadata);
+        if (g.id) metaStore[g.id] = details;
+        if (g.name) metaStore[g.name.trim().toLowerCase()] = details;
       }
     }
     isInitialized = true;
@@ -238,7 +278,7 @@ async function saveGosalaMetaAsync(id, name, meta) {
   const existing = { ...metaStore[id] || (name ? metaStore[name.trim().toLowerCase()] : {}) || {} };
   const updated = {
     ...existing,
-    ...meta
+    ...sanitizeGosalaMeta(meta)
   };
   Object.keys(updated).forEach((k) => {
     if (updated[k] === void 0) {
@@ -294,142 +334,127 @@ function deleteGosalaMeta(id, name) {
   });
 }
 
-// server/animalMeta.ts
+// server/services/animalRecords.ts
+var types = {
+  COW: "Cow",
+  BULL: "Bull",
+  CALF: "Calf",
+  BUFFALO: "Buffalo",
+  COW_AND_CALF: "Cow & Calf"
+};
+function animalType(value) {
+  return Object.keys(types).find((key) => value === key || value === types[key]);
+}
+function metadataObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+function animalMetadata(patch) {
+  const fields = [
+    "tagId",
+    "age",
+    "weight",
+    "height",
+    "category",
+    "assignedHandler",
+    "lactationStatus",
+    "temperament",
+    "sacredMarks",
+    "ceremonialPurposes",
+    "diet",
+    "healthNotes",
+    "photo",
+    "photos",
+    "vetInfo",
+    "dietInfo",
+    "customDetails",
+    "maxDailyTrips",
+    "maxRadiusKm",
+    "cooldownMinutes"
+  ];
+  return Object.fromEntries(fields.filter((key) => patch[key] !== void 0).map((key) => [key, patch[key]]));
+}
+function serializeAnimal(animal) {
+  const meta = metadataObject(animal.metadata);
+  return {
+    ...meta,
+    id: animal.id,
+    name: animal.name,
+    type: types[animal.type],
+    breed: animal.breed ?? void 0,
+    gosala: animal.gosala.name,
+    gosalaId: animal.gosalaId,
+    age: meta.age ?? (animal.ageYears === null ? "" : `${animal.ageYears} years`),
+    ageYears: animal.ageYears ?? void 0,
+    price: animal.price,
+    status: meta.status ?? (animal.healthStatus === "HEALTHY" ? "Available" : "Resting Buffer"),
+    todayBookings: 0,
+    maxDailyTrips: meta.maxDailyTrips ?? (animal.type === "CALF" || animal.ageYears !== null && (animal.ageYears < 3 || animal.ageYears > 10) ? 1 : 2),
+    maxRadiusKm: meta.maxRadiusKm ?? 20,
+    cooldownMinutes: meta.cooldownMinutes ?? 90,
+    customDetails: meta.customDetails ?? [],
+    photos: meta.photos ?? (meta.photo ? [meta.photo] : [])
+  };
+}
+async function findAnimal(key, where = {}, db = prisma) {
+  const byId = await db.animal.findFirst({ where: { ...where, id: key }, include: { gosala: true } });
+  if (byId) return { animal: byId, ambiguous: false };
+  const results = await db.animal.findMany({
+    where: { ...where, name: { equals: key, mode: "insensitive" } },
+    include: { gosala: true },
+    take: 2
+  });
+  return { animal: results.length === 1 ? results[0] : null, ambiguous: results.length > 1 };
+}
+function canScheduleAnimal(animal) {
+  return animal.isActive && animal.healthStatus === "HEALTHY" && !["Under Audit", "Vet Care", "Heat Hold", "Recovering", "Resting Buffer"].includes(metadataObject(animal.metadata).status);
+}
+
+// server/userMeta.ts
 var metaStore2 = {};
 var isInitialized2 = false;
 async function initMetaStore2() {
   if (isInitialized2) return;
-  try {
-    const animals = await prisma.animal.findMany({
-      select: { id: true, name: true, metadata: true }
-    });
-    for (const a of animals) {
-      if (a.metadata && typeof a.metadata === "object") {
-        if (a.id) metaStore2[a.id] = a.metadata;
-        if (a.name) metaStore2[a.name.trim().toLowerCase()] = a.metadata;
-      }
-    }
-    isInitialized2 = true;
-  } catch (err) {
-    console.warn("[animalMeta] Could not preload animals metadata from DB:", err?.message);
-  }
-}
-initMetaStore2().catch(() => {
-});
-function getAnimalMeta(name) {
-  if (!name) return {};
-  const normalized = name.trim().toLowerCase();
-  if (metaStore2[normalized]) return metaStore2[normalized];
-  for (const [key, val] of Object.entries(metaStore2)) {
-    if (key.toLowerCase() === normalized || key.toLowerCase().includes(normalized) || normalized.includes(key.toLowerCase())) {
-      return val;
-    }
-  }
-  return {};
-}
-function getAllAnimalMeta() {
-  return metaStore2;
-}
-function saveAnimalMeta(name, meta) {
-  if (!name) return;
-  const normalized = name.trim().toLowerCase();
-  const existing = metaStore2[normalized] || {};
-  const updated = {
-    ...existing,
-    ...meta,
-    name: meta.name || existing.name || name.trim()
-  };
-  Object.keys(updated).forEach((k) => {
-    if (updated[k] === void 0) {
-      delete updated[k];
-    }
-  });
-  metaStore2[normalized] = updated;
-  prisma.animal.findFirst({
-    where: {
-      OR: [
-        { name: { equals: name.trim(), mode: "insensitive" } },
-        { id: name.trim() }
-      ]
-    }
-  }).then(async (animal) => {
-    if (animal) {
-      metaStore2[animal.id] = updated;
-      metaStore2[animal.name.trim().toLowerCase()] = updated;
-      await prisma.animal.update({
-        where: { id: animal.id },
-        data: { metadata: updated }
-      });
-    }
-  }).catch((err) => {
-    console.error(`[animalMeta] Failed to persist metadata to DB for ${name}:`, err.message);
-  });
-}
-function deleteAnimalMeta(name) {
-  if (!name) return;
-  const normalized = name.trim().toLowerCase();
-  delete metaStore2[normalized];
-  prisma.animal.findFirst({
-    where: {
-      OR: [
-        { name: { equals: name.trim(), mode: "insensitive" } },
-        { id: name.trim() }
-      ]
-    }
-  }).then(async (animal) => {
-    if (animal) {
-      await prisma.animal.update({
-        where: { id: animal.id },
-        data: { metadata: {} }
-      });
-    }
-  }).catch(() => {
-  });
-}
-
-// server/userMeta.ts
-var metaStore3 = {};
-var isInitialized3 = false;
-async function initMetaStore3() {
-  if (isInitialized3) return;
   try {
     const users = await prisma.user.findMany({
       select: { id: true, email: true, metadata: true }
     });
     for (const u of users) {
       if (u.metadata && typeof u.metadata === "object") {
-        if (u.id) metaStore3[u.id.toLowerCase()] = u.metadata;
-        if (u.email) metaStore3[u.email.toLowerCase()] = u.metadata;
+        const { password: _discardedPassword, ...safeMeta } = u.metadata;
+        if (u.id) metaStore2[u.id.toLowerCase()] = safeMeta;
+        if (u.email) metaStore2[u.email.toLowerCase()] = safeMeta;
       }
     }
-    isInitialized3 = true;
+    isInitialized2 = true;
   } catch (err) {
     console.warn("[userMeta] Could not preload users metadata from DB:", err?.message);
   }
 }
-initMetaStore3().catch(() => {
+initMetaStore2().catch(() => {
 });
 function getUserMeta(identifier) {
   if (!identifier) return {};
   const key = identifier.trim().toLowerCase();
-  return metaStore3[key] || {};
+  const { password: _discardedPassword, ...safeMeta } = metaStore2[key] || {};
+  return safeMeta;
 }
 function saveUserMeta(identifier, patch) {
   if (!identifier) return;
   const key = identifier.trim().toLowerCase();
-  const existing = metaStore3[key] || {};
+  const { password: _discardedPassword, ...existing } = metaStore2[key] || {};
+  const { password: _ignoredPassword, ...safePatch } = patch;
   const updated = {
     ...existing,
-    ...patch,
-    customerData: patch.customerData ? { ...existing.customerData || {}, ...patch.customerData } : existing.customerData,
-    driverData: patch.driverData ? { ...existing.driverData || {}, ...patch.driverData } : existing.driverData,
-    managerData: patch.managerData ? { ...existing.managerData || {}, ...patch.managerData } : existing.managerData,
-    adminData: patch.adminData ? { ...existing.adminData || {}, ...patch.adminData } : existing.adminData,
-    bankDetails: patch.bankDetails ? { ...existing.bankDetails || {}, ...patch.bankDetails } : existing.bankDetails,
-    assignedRegion: patch.assignedRegion !== void 0 ? patch.assignedRegion : existing.assignedRegion,
-    migrationHistory: patch.migrationHistory !== void 0 ? patch.migrationHistory : existing.migrationHistory
+    ...safePatch,
+    customerData: safePatch.customerData ? { ...existing.customerData || {}, ...safePatch.customerData } : existing.customerData,
+    driverData: safePatch.driverData ? { ...existing.driverData || {}, ...safePatch.driverData } : existing.driverData,
+    managerData: safePatch.managerData ? { ...existing.managerData || {}, ...safePatch.managerData } : existing.managerData,
+    adminData: safePatch.adminData ? { ...existing.adminData || {}, ...safePatch.adminData } : existing.adminData,
+    bankDetails: safePatch.bankDetails ? { ...existing.bankDetails || {}, ...safePatch.bankDetails } : existing.bankDetails,
+    assignedRegion: safePatch.assignedRegion !== void 0 ? safePatch.assignedRegion : existing.assignedRegion,
+    migrationHistory: safePatch.migrationHistory !== void 0 ? safePatch.migrationHistory : existing.migrationHistory
   };
-  metaStore3[key] = updated;
+  metaStore2[key] = updated;
   prisma.user.findFirst({
     where: {
       OR: [
@@ -439,8 +464,8 @@ function saveUserMeta(identifier, patch) {
     }
   }).then(async (user) => {
     if (user) {
-      metaStore3[user.id.toLowerCase()] = updated;
-      if (user.email) metaStore3[user.email.toLowerCase()] = updated;
+      metaStore2[user.id.toLowerCase()] = updated;
+      if (user.email) metaStore2[user.email.toLowerCase()] = updated;
       await prisma.user.update({
         where: { id: user.id },
         data: { metadata: updated }
@@ -450,258 +475,9 @@ function saveUserMeta(identifier, patch) {
     console.error(`[userMeta] Failed to persist metadata to DB for ${identifier}:`, err.message);
   });
 }
-function deleteUserMeta(identifier) {
-  if (!identifier) return;
-  const key = identifier.trim().toLowerCase();
-  delete metaStore3[key];
-  prisma.user.findFirst({
-    where: {
-      OR: [
-        { email: { equals: identifier, mode: "insensitive" } },
-        { id: identifier }
-      ]
-    }
-  }).then(async (user) => {
-    if (user) {
-      delete metaStore3[user.id.toLowerCase()];
-      if (user.email) delete metaStore3[user.email.toLowerCase()];
-      await prisma.user.update({
-        where: { id: user.id },
-        data: { metadata: {} }
-      });
-    }
-  }).catch(() => {
-  });
-}
-var setUserMeta = saveUserMeta;
 
 // server/services/payoutEngine.ts
 var lastSweepTimestamp = null;
-function generateRbiUtr(ifscCode = "HDFC0001824") {
-  const prefix = (ifscCode.slice(0, 4) || "HDFC").toUpperCase();
-  const yearCode = "26";
-  const dayOfYear = String(Math.floor(1 + Math.random() * 365)).padStart(3, "0");
-  const randNum = String(Math.floor(1e5 + Math.random() * 9e5));
-  return `${prefix}N${yearCode}${dayOfYear}${randNum}`;
-}
-function resolveGaushalaBankDetails(gosalaName, serverProfiles, gosalaRecord) {
-  const superAdminBank = serverProfiles?.super_admin?.bankDetails;
-  const managerBank = serverProfiles?.manager?.bankDetails;
-  if (managerBank && managerBank.accountNumber) {
-    const rawAcc = managerBank.accountNumber || "";
-    const masked = rawAcc.length > 4 ? `\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022 ${rawAcc.slice(-4)}` : rawAcc;
-    return {
-      beneficiary: managerBank.accountBeneficiary || `${gosalaName} Charitable Trust`,
-      bankName: managerBank.branchName ? `${managerBank.bankName} \xB7 ${managerBank.branchName}` : managerBank.bankName || "Andhra Bank \xB7 Hitec City",
-      accountMasked: masked,
-      ifsc: managerBank.ifscCode || "HDFC2342523",
-      accountType: managerBank.accountType || "CURRENT_TRUST",
-      payoutMode: "RBI_RTGS"
-    };
-  }
-  if (superAdminBank && superAdminBank.accountNumber) {
-    const rawAcc = superAdminBank.accountNumber || "";
-    const masked = rawAcc.length > 4 ? `\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022 ${rawAcc.slice(-4)}` : rawAcc;
-    return {
-      beneficiary: superAdminBank.accountBeneficiary || "GOMAA Central Trust",
-      bankName: superAdminBank.branchName ? `${superAdminBank.bankName} \xB7 ${superAdminBank.branchName}` : superAdminBank.bankName || "HDFC Bank \xB7 Central Treasury",
-      accountMasked: masked,
-      ifsc: superAdminBank.ifscCode || "HDFC2342523",
-      accountType: superAdminBank.accountType || "NODAL_ESCROW",
-      payoutMode: "RBI_RTGS"
-    };
-  }
-  const customBank = gosalaRecord?.customDetails?.find(
-    (cd) => cd.key?.toLowerCase().includes("bank")
-  )?.value;
-  const customAcc = gosalaRecord?.customDetails?.find(
-    (cd) => cd.key?.toLowerCase().includes("account")
-  )?.value;
-  const customIfsc = gosalaRecord?.customDetails?.find(
-    (cd) => cd.key?.toLowerCase().includes("ifsc")
-  )?.value;
-  return {
-    beneficiary: `${gosalaName} Charitable Trust`,
-    bankName: customBank || "HDFC Bank Ltd \xB7 Kondapur Branch, Hyderabad",
-    accountMasked: customAcc || "\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022 4829",
-    ifsc: customIfsc || "HDFC0001824",
-    accountType: "CURRENT_TRUST",
-    payoutMode: "DIRECT_RBI_NEFT"
-  };
-}
-async function executeAutomatedSweep(options) {
-  const dbConfig = await prisma.masterPricingConfig.findFirst().catch(() => null);
-  const pricingConfig = dbConfig || {
-    commissionPct: 25,
-    samagriGaushalaCutPct: 90,
-    transportPassThroughPct: 100,
-    disbursementCycle: "CONTINUOUS_T_PLUS_ONE"
-  };
-  const defaultCommPct = pricingConfig.commissionPct ?? 25;
-  const samagriCutPct = pricingConfig.samagriGaushalaCutPct ?? 90;
-  const transportCutPct = pricingConfig.transportPassThroughPct ?? 100;
-  const cycle = options.cycleType || pricingConfig.disbursementCycle || "CONTINUOUS_T_PLUS_ONE";
-  const dbBookings = await prisma.booking.findMany().catch(() => []);
-  const allBookings = dbBookings.map((b) => ({
-    ...b,
-    gosala: b.gosalaName ?? b.gosala ?? "Gaushala_01",
-    base: b.baseRate ?? b.base ?? 3500,
-    extraTime: b.extraTimeFee ?? b.extraTime ?? 0,
-    transport: b.transportFee ?? b.transport ?? 0,
-    addons: b.addonsFee ?? b.addons ?? 0,
-    total: b.totalAmount ?? b.total ?? 3500
-  }));
-  let allGosalas = [];
-  try {
-    allGosalas = await prisma.gosala.findMany({ where: { isActive: true } });
-  } catch {
-  }
-  const eligibleBookings = allBookings.filter((b) => {
-    const bGosala = b.gosalaName || b.gosala;
-    if (options.targetGosala && bGosala !== options.targetGosala) {
-      return false;
-    }
-    return b.status === "Completed" || b.status === "In Service" || b.status === "Confirmed" || b.handoverOtpVerified === true;
-  });
-  if (eligibleBookings.length > 0 && process.env.GOMAA_PAYOUT_PROVIDER_ENABLED !== "true") {
-    return {
-      success: false,
-      disbursedBatches: [],
-      totalDisbursed: 0,
-      totalRetained: 0,
-      cycle,
-      message: "Payout provider is not configured; no settlement was created."
-    };
-  }
-  const gosalaGroups = /* @__PURE__ */ new Map();
-  eligibleBookings.forEach((b) => {
-    const gName = b.gosalaName || b.gosala || allGosalas[0] && allGosalas[0].name || "Gaushala_01";
-    if (!gosalaGroups.has(gName)) {
-      gosalaGroups.set(gName, []);
-    }
-    gosalaGroups.get(gName).push(b);
-  });
-  if (gosalaGroups.size === 0) {
-    return {
-      success: true,
-      disbursedBatches: [],
-      totalDisbursed: 0,
-      totalRetained: 0,
-      cycle,
-      message: "No eligible bookings are ready for settlement."
-    };
-  }
-  const disbursedBatches = [];
-  let totalDisbursed = 0;
-  let totalRetained = 0;
-  const batchWeekLabel = `BTH-${(/* @__PURE__ */ new Date()).getFullYear()}-W${Math.ceil(
-    ((/* @__PURE__ */ new Date()).getDate() + new Date((/* @__PURE__ */ new Date()).getFullYear(), 0, 1).getDay()) / 7
-  )}`;
-  for (const [gName, bks] of gosalaGroups.entries()) {
-    const gosalaRecord = allGosalas.find((g) => g.name.toLowerCase() === gName.toLowerCase()) || allGosalas.find((g) => g.id === bks[0]?.gosalaId) || allGosalas[0];
-    let grossAmount = 0;
-    let payableAmount = 0;
-    let commissionAmount = 0;
-    if (bks.length > 0) {
-      for (const b of bks) {
-        grossAmount += b.total || 0;
-        const commPct = b.commissionPct ?? gosalaRecord?.customCommissionPct ?? defaultCommPct;
-        const ritualBaseTotal = (b.base || 0) + (b.extraTime || 0);
-        const gaushalaNetPct = 100 - commPct;
-        let ritualShare = 0;
-        if (gosalaRecord?.customCommissionFlat) {
-          ritualShare = Math.max(0, ritualBaseTotal - gosalaRecord.customCommissionFlat);
-        } else {
-          ritualShare = Math.round(ritualBaseTotal * (gaushalaNetPct / 100));
-        }
-        const transportShare = Math.round((b.transport || 0) * (transportCutPct / 100));
-        const samagriShare = Math.round((b.addons || 0) * (samagriCutPct / 100));
-        const bookingPayable = ritualShare + transportShare + samagriShare;
-        const bookingCommission = ritualBaseTotal - ritualShare + ((b.addons || 0) - samagriShare);
-        payableAmount += bookingPayable;
-        commissionAmount += bookingCommission;
-      }
-    }
-    const bank = resolveGaushalaBankDetails(gName, options.serverProfiles, gosalaRecord);
-    const utr = generateRbiUtr(bank.ifsc);
-    const batchId = `SWEEP-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`.toUpperCase();
-    const idempotencyKey = `sweep_${gName.replace(/\s+/g, "_")}_${batchWeekLabel}_${Date.now()}`;
-    const summary = {
-      batchId,
-      batchLabel: batchWeekLabel,
-      gosalaName: gName,
-      gosalaId: gosalaRecord?.id,
-      sevasCount: bks.length,
-      grossAmount,
-      commissionPct: defaultCommPct,
-      commissionAmount,
-      payableAmount,
-      utrNumber: utr,
-      bankBeneficiary: bank.beneficiary,
-      bankName: bank.bankName,
-      accountMasked: bank.accountMasked,
-      ifscCode: bank.ifsc,
-      payoutMode: bank.payoutMode,
-      disbursedAt: (/* @__PURE__ */ new Date()).toISOString(),
-      status: "Paid"
-    };
-    try {
-      const gId = gosalaRecord?.id || bks[0]?.gosalaId;
-      if (gId) {
-        await prisma.settlementBatch.create({
-          data: {
-            gosalaId: gId,
-            gosalaName: gosalaRecord?.name || gName,
-            batch: batchWeekLabel,
-            bookingsCount: summary.sevasCount,
-            grossAmount: summary.grossAmount,
-            commissionPct: summary.commissionPct,
-            commissionAmount: summary.commissionAmount,
-            payableAmount: summary.payableAmount,
-            status: "PAID",
-            utrNumber: utr,
-            bankBeneficiary: bank.beneficiary,
-            bankName: bank.bankName,
-            accountMasked: bank.accountMasked,
-            ifscCode: bank.ifsc,
-            payoutMode: bank.payoutMode,
-            disbursedAt: /* @__PURE__ */ new Date(),
-            disbursementCycle: cycle,
-            idempotencyKey
-          }
-        });
-      }
-    } catch (err) {
-      console.warn("Settlement batch DB persist fallback:", err?.message);
-    }
-    disbursedBatches.push(summary);
-    totalDisbursed += payableAmount;
-    totalRetained += commissionAmount;
-  }
-  lastSweepTimestamp = (/* @__PURE__ */ new Date()).toISOString();
-  wsHub.broadcastToChannel("channel:admin", "SETTLEMENT_SWEEP_EXECUTED", {
-    batches: disbursedBatches,
-    totalDisbursed,
-    totalRetained,
-    disbursedAt: lastSweepTimestamp,
-    cycle
-  });
-  wsHub.broadcastToChannel("channel:manager", "ROLE_ALERT", {
-    targetRole: "GOSALA_MANAGER",
-    title: "Escrow Disbursement Swept to Charity Bank",
-    message: `\u20B9${totalDisbursed.toLocaleString("en-IN")} successfully disbursed to your bank account with official RBI UTR reference.`,
-    priority: "HIGH",
-    timestamp: lastSweepTimestamp
-  });
-  return {
-    success: true,
-    disbursedBatches,
-    totalDisbursed,
-    totalRetained,
-    cycle,
-    message: `Successfully executed automated sweep for ${disbursedBatches.length} Gaushala(s). Total disbursed: \u20B9${totalDisbursed.toLocaleString("en-IN")}.`
-  };
-}
 async function getScheduleStatus() {
   const dbConfig = await prisma.masterPricingConfig.findFirst().catch(() => null);
   const pricingConfig = dbConfig || {
@@ -775,53 +551,6 @@ prisma.masterPricingConfig.findFirst().then((dbCfg) => {
 });
 function updateCachedPricingConfig(patch) {
   cachedPricingConfig = { ...cachedPricingConfig, ...patch };
-}
-function calculateBookingPrice(params) {
-  const cfg = cachedPricingConfig;
-  const base = params.baseRate ?? 3500;
-  const durationMin = params.durationMin || cfg.standardMin || 60;
-  const standardMin = cfg.standardMin || 60;
-  const extraMin = Math.max(0, durationMin - standardMin);
-  const unitMin = params.extraUnitMin ?? (cfg.extraUnitMin || 30);
-  const unitRate = params.extraUnitRate ?? (cfg.extraUnitRate || 500);
-  const extraUnits = Math.ceil(extraMin / unitMin);
-  const extraTime = extraUnits * unitRate;
-  const distanceKm = params.distanceKm || 0;
-  const freeKm = params.freeKm ?? (cfg.freeKm || 5);
-  const perKm = params.perKm ?? (cfg.perKm || 50);
-  const chargeableKm = Math.max(0, Math.round((distanceKm - freeKm) * 10) / 10);
-  const transport = Math.round(chargeableKm * perKm / 10) * 10;
-  const addons = params.addonsCost || 0;
-  const discount = params.discount || 0;
-  const subtotal = Math.max(0, base + extraTime + transport + addons - discount);
-  const taxPct = params.taxPct !== void 0 ? params.taxPct : cfg.taxPct || 12;
-  const tax = Math.round(subtotal * taxPct / 100);
-  const total = subtotal + tax;
-  const commissionPct = params.commissionPct !== void 0 ? params.commissionPct : cfg.commissionPct || 20;
-  const sevaTotal = base + extraTime;
-  let commission = 0;
-  if (params.commissionFlat !== void 0 && params.commissionFlat > 0) {
-    commission = params.commissionFlat;
-  } else {
-    commission = Math.round(sevaTotal * commissionPct / 100);
-  }
-  const gosalaPayable = Math.max(0, sevaTotal - commission) + transport + addons;
-  return {
-    base,
-    extraTime,
-    transport,
-    addons,
-    tax,
-    discount,
-    total,
-    commission,
-    commissionPct,
-    gosalaPayable,
-    freeKmSnapshot: freeKm,
-    perKmSnapshot: perKm,
-    extraUnitRateSnapshot: unitRate,
-    chargeableKm
-  };
 }
 
 // server/services/quoteService.ts
@@ -961,7 +690,7 @@ function verifyQuote(token, customerId) {
 }
 
 // server/router.ts
-import crypto9 from "node:crypto";
+import crypto10 from "node:crypto";
 
 // server/services/razorpayService.ts
 import crypto3 from "node:crypto";
@@ -1012,9 +741,10 @@ async function verifyCapturedPayment(input, options = {}) {
   const orderId = text(input?.orderId, "order");
   const signature = text(input?.signature, "signature");
   const customerId = text(input?.customerId, "customer");
-  const quoteToken = text(input?.quoteToken, "quote", 4096);
-  const holdId = text(input?.holdId, "hold");
+  const quoteToken = input?.quoteToken ? text(input.quoteToken, "quote", 4096) : void 0;
+  const holdId = input?.holdId ? text(input.holdId, "hold") : void 0;
   const amountPaise = amount(input?.amountPaise);
+  const purpose = input?.purpose;
   const c = config(options);
   const expected = crypto3.createHmac("sha256", c.keySecret).update(`${orderId}|${paymentId}`).digest("hex");
   if (!equalHex(signature, expected)) throw new Error("Invalid payment signature");
@@ -1027,7 +757,8 @@ async function verifyCapturedPayment(input, options = {}) {
   if (payment.id !== paymentId || payment.order_id !== void 0 && payment.order_id !== orderId || payment.captured !== true || payment.status !== "captured" || payment.currency !== "INR" || payment.amount !== amountPaise) throw new Error("Payment verification failed");
   if (order.id !== orderId || order.amount !== amountPaise || order.currency !== "INR" || order.status !== "paid") throw new Error("Order verification failed");
   const notes = order.notes ?? {};
-  if (notes.customerId !== customerId || notes.holdId !== holdId || notes.quoteDigest !== digest(quoteToken)) throw new Error("Order ownership verification failed");
+  if (notes.customerId !== customerId || holdId && notes.holdId !== holdId || quoteToken && notes.quoteDigest !== digest(quoteToken)) throw new Error("Order ownership verification failed");
+  if (purpose && notes.purpose !== purpose) throw new Error("Payment order purpose does not match");
   return { paymentId, orderId, customerId, holdId, amountPaise };
 }
 async function createPaymentOrder(input, options = {}) {
@@ -1035,8 +766,9 @@ async function createPaymentOrder(input, options = {}) {
   const quoteToken = text(input?.quoteToken, "quote");
   const holdId = text(input?.holdId, "hold");
   const amountPaise = amount(input?.amountPaise);
+  const purpose = input?.purpose;
   try {
-    const order = await request("/orders", options, "POST", { amount: amountPaise, currency: "INR", notes: { customerId, holdId, quoteDigest: digest(quoteToken) } });
+    const order = await request("/orders", options, "POST", { amount: amountPaise, currency: "INR", notes: { customerId, holdId, quoteDigest: digest(quoteToken), ...purpose ? { purpose } : {} } });
     if (typeof order.id === "string" && order.id) {
       return { orderId: order.id, amountPaise, currency: "INR" };
     }
@@ -1109,6 +841,9 @@ async function postEntry(tx, e) {
   if (!e.idempotencyKey) throw new LedgerError("An idempotencyKey is required", "INVALID");
   const existing = await tx.walletTransaction.findUnique({ where: { idempotencyKey: e.idempotencyKey } });
   if (existing) {
+    if (existing.walletId !== e.walletId || existing.type !== e.type || existing.amountPaise !== e.amountPaise || existing.purpose !== e.purpose || (existing.referenceId ?? null) !== (e.referenceId ?? null)) {
+      throw new LedgerError("This transaction reference is already in use", "CONFLICT");
+    }
     if (existing.status !== "SUCCESS") {
       throw new LedgerError(`Entry ${e.idempotencyKey} previously ended in ${existing.status}`, "CONFLICT");
     }
@@ -1262,16 +997,16 @@ async function creditWallet(input) {
     };
   });
 }
-async function debitWallet(input) {
+async function debitWallet(input, transaction) {
   const { userId, purpose, referenceId, idempotencyKey, description, metadata } = input;
   const amountPaise = BigInt(input.amountPaise);
   if (amountPaise <= 0n) throw new Error("Debit amount must be greater than zero");
   if (!idempotencyKey || typeof idempotencyKey !== "string") {
     throw new Error("A unique idempotencyKey is required for wallet mutations");
   }
-  return await runLedgerTx(async (tx) => {
+  const debit = async (tx) => {
     const wallet = await tx.wallet.findUnique({ where: { userId } });
-    if (!wallet) throw new Error("Wallet not found. Top-up required before debiting.");
+    if (!wallet) throw new LedgerError("Wallet not found. Top-up required before debiting.", "INSUFFICIENT_FUNDS");
     const entry = await postEntry(tx, {
       walletId: wallet.id,
       type: "DEBIT",
@@ -1293,7 +1028,8 @@ async function debitWallet(input) {
       balanceAfter: entry.balanceAfter.toString(),
       balanceRupees: Number(entry.balanceAfter) / 100
     };
-  });
+  };
+  return transaction ? debit(transaction) : runLedgerTx(debit);
 }
 async function getWalletTransactions(userId, limit = 50) {
   const wallet = await getOrCreateWallet(userId);
@@ -1366,7 +1102,6 @@ function recordAdminLoginAttempt(ipOrKey, success) {
   }
   adminRateLimitMap.set(ipOrKey, entry);
 }
-var inMemoryPasswords = /* @__PURE__ */ new Map();
 function generateUniqueId(role, phone) {
   const cleanDigits = (phone || "").replace(/\D/g, "");
   const suffix = cleanDigits.length >= 4 ? cleanDigits.slice(-4) : Math.floor(1e3 + Math.random() * 9e3).toString();
@@ -1737,7 +1472,10 @@ async function adminCreateUser(payload, adminUser) {
   const role = payload.role || "customer";
   const dbRole = mapFrontendToDbRole(role);
   const feRole = mapDbRoleToFrontend(dbRole);
-  const passwordRaw = payload.password && payload.password.length >= 6 ? payload.password : "Manager@Gomaa2026!";
+  const passwordRaw = typeof payload.password === "string" ? payload.password : "";
+  if (passwordRaw.length < 8) {
+    throw new Error("A password of at least 8 characters is required");
+  }
   const passwordHash = hashPassword(passwordRaw);
   const existing = await prisma.user.findFirst({
     where: {
@@ -1749,6 +1487,9 @@ async function adminCreateUser(payload, adminUser) {
   });
   let user;
   if (existing) {
+    if (adminUser?.role !== "super_admin" || existing.email.toLowerCase() !== emailNorm) {
+      throw new Error("An account with that email or phone already exists");
+    }
     user = await prisma.user.update({
       where: { id: existing.id },
       data: {
@@ -1773,10 +1514,6 @@ async function adminCreateUser(payload, adminUser) {
       }
     });
   }
-  saveUserMeta(user.email, { password: passwordRaw });
-  saveUserMeta(user.id, { password: passwordRaw });
-  inMemoryPasswords.set(user.email.toLowerCase(), passwordRaw);
-  inMemoryPasswords.set(user.id, passwordRaw);
   try {
     await getOrCreateWallet(user.id);
   } catch {
@@ -1937,7 +1674,7 @@ async function getAllUsers() {
       prisma.gosala.findMany({ where: { isActive: true } }).catch(() => [])
     ]);
     if (users && users.length > 0) {
-      return users.map((u) => {
+      return users.filter((user) => !metadataObject(user.metadata).archivedAt).map((u) => {
         let assignedGosalas = (u.managerAssignments || []).map((a) => ({
           id: a.gosala.id,
           name: a.gosala.name
@@ -2002,36 +1739,53 @@ async function updateUser(id, updates) {
   const { password: _password, ...safeUpdated } = updated;
   return safeUpdated;
 }
-async function deleteUser(id) {
-  if (!id) return null;
-  const cleanId = id.startsWith("MGR-") ? id.replace(/^MGR-/, "") : id;
-  const u = await prisma.user.findFirst({
-    where: {
-      OR: [
-        { id },
-        { id: cleanId },
-        { uniqueId: id },
-        { email: { equals: id, mode: "insensitive" } },
-        { name: { equals: id, mode: "insensitive" } }
-      ]
+async function archiveAccount(id) {
+  return runLedgerTx(async (tx) => {
+    const user = await tx.user.findUnique({ where: { id } });
+    if (!user) return;
+    if (user.role === "SUPER_ADMIN") throw new LedgerError("Super Admin accounts cannot be archived here", "CONFLICT");
+    const current = metadataObject(user.metadata);
+    if (current.archivedAt) return;
+    if (user.role === "OPERATIONS_ADMIN" && await tx.gosala.count({
+      where: { OR: [{ adminId: id }, { adminId: null, adminEmail: { equals: user.email, mode: "insensitive" } }] }
+    })) {
+      throw new LedgerError("Transfer this admin's Gaushala portfolio before archiving the account", "CONFLICT");
+    }
+    const assignments = await tx.gosalaManagerAssignment.findMany({
+      where: { userId: id, status: "Active" },
+      include: { gosala: true }
+    });
+    await tx.user.update({ where: { id, updatedAt: user.updatedAt }, data: {
+      isActive: false,
+      metadata: { ...current, archivedAt: (/* @__PURE__ */ new Date()).toISOString() }
+    } });
+    await tx.gosalaManagerAssignment.updateMany({ where: { userId: id }, data: { status: "Inactive" } });
+    for (const { gosala } of assignments) {
+      const replacement = await tx.gosalaManagerAssignment.findFirst({
+        where: { gosalaId: gosala.id, status: "Active", user: { isActive: true } },
+        select: { user: { select: { id: true, name: true } } },
+        orderBy: { assignedAt: "asc" }
+      });
+      await tx.gosala.update({
+        where: { id: gosala.id, updatedAt: gosala.updatedAt },
+        data: { metadata: {
+          ...metadataObject(gosala.metadata),
+          managerId: replacement?.user.id ?? gosala.adminId ?? "",
+          managerName: replacement?.user.name ?? "Operations Admin (Acting Manager)",
+          isActingManager: !replacement,
+          actAsManagerMyself: !replacement
+        } }
+      });
     }
   });
-  if (u) {
-    deleteUserMeta(u.email);
-    deleteUserMeta(u.id);
-    await prisma.gosalaManagerAssignment.deleteMany({
-      where: { userId: u.id }
-    }).catch(() => {
-    });
-    try {
-      await prisma.user.delete({ where: { id: u.id } });
-    } catch (err) {
-      console.warn("[deleteUser] prisma delete notice:", err?.message);
-    }
-    return { id: u.id, email: u.email, deleted: true };
-  }
-  deleteUserMeta(id);
-  return { id, deleted: true };
+}
+async function deleteUser(id) {
+  const user = await prisma.user.findFirst({
+    where: { OR: [{ id }, { uniqueId: id }, { email: { equals: id, mode: "insensitive" } }] },
+    select: { id: true, email: true }
+  });
+  if (user) await archiveAccount(user.id);
+  return { id: user?.id ?? id, email: user?.email, deleted: true };
 }
 async function switchUserContext(caller, targetRole) {
   if (!caller || !caller.userId) {
@@ -3096,29 +2850,8 @@ If this was not you, contact the Super Admin straight away and change your passw
   })
 };
 
-// server/auth/authorization.ts
-var normalize = (value) => String(value ?? "").trim().toLowerCase();
-var values = (items) => Array.isArray(items) ? items.map(normalize).filter(Boolean) : [];
-function getAllowedGosalaIds(user) {
-  return Array.from(/* @__PURE__ */ new Set([...values(user.gosalaIds), ...values(user.gosalaNames)]));
-}
-function hasGosalaScope(user, resource) {
-  const allowed = new Set(getAllowedGosalaIds(user));
-  if (!allowed.size) return false;
-  return [resource.id, resource.gosalaId, resource.name, resource.gosala].map(normalize).some((value) => value !== "" && allowed.has(value));
-}
-function canAccessBooking(user, booking) {
-  if (user.role === "super_admin") return true;
-  if (user.role === "customer") return normalize(booking.customerId) !== "" && normalize(booking.customerId) === normalize(user.userId);
-  if (user.role === "driver") return normalize(booking.driverId) !== "" && normalize(booking.driverId) === normalize(user.userId);
-  if (user.role === "admin" || user.role === "manager") return hasGosalaScope(user, booking);
-  return false;
-}
-function canUseLiveTracking(user) {
-  return user.role !== "super_admin" && (user.role === "admin" || user.role === "manager" || user.role === "customer" || user.role === "driver");
-}
-
 // server/services/hubService.ts
+import { randomUUID } from "node:crypto";
 import fs from "fs";
 import path from "path";
 var CUSTOM_HUBS_FILE = path.resolve(process.cwd(), "server/data/custom_hubs.json");
@@ -3391,42 +3124,18 @@ var BASELINE_INDIAN_HUBS = [
     pincodePrefixes: ["641001", "641018"]
   }
 ];
-var customHubsCache = [];
-var isLoaded = false;
-function ensureCustomHubsLoaded() {
-  if (isLoaded) return;
-  try {
-    if (fs.existsSync(CUSTOM_HUBS_FILE)) {
-      const raw = fs.readFileSync(CUSTOM_HUBS_FILE, "utf-8");
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        customHubsCache = parsed;
-      }
-    }
-  } catch (err) {
-    console.warn("[HubService] Could not read custom_hubs.json:", err);
-    customHubsCache = [];
-  } finally {
-    isLoaded = true;
-  }
+function hubKey(hub) {
+  return [hub.state, hub.city, hub.name].map((part) => part.trim().toLowerCase()).join("::");
 }
-function persistCustomHubs() {
-  try {
-    const dir = path.dirname(CUSTOM_HUBS_FILE);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    fs.writeFileSync(CUSTOM_HUBS_FILE, JSON.stringify(customHubsCache, null, 2), "utf-8");
-  } catch (err) {
-    console.error("[HubService] Failed to write custom_hubs.json:", err);
-  }
+async function getAllOperationalHubs(db = prisma) {
+  const records = await db.operationalHubRecord.findMany();
+  const stored = records.map((row) => ({ ...row.data, id: row.id }));
+  const legacy = fs.existsSync(CUSTOM_HUBS_FILE) ? JSON.parse(fs.readFileSync(CUSTOM_HUBS_FILE, "utf8")) : [];
+  const combined = new Map([...BASELINE_INDIAN_HUBS, ...legacy].map((hub) => [hubKey(hub), hub]));
+  for (const hub of stored) combined.set(hubKey(hub), hub);
+  return [...combined.values()];
 }
-function getAllOperationalHubs() {
-  ensureCustomHubsLoaded();
-  return [...BASELINE_INDIAN_HUBS, ...customHubsCache];
-}
-function createOperationalHub(payload) {
-  ensureCustomHubsLoaded();
+async function createOperationalHub(payload) {
   const cleanState = (payload.state || "").trim();
   const cleanCity = (payload.city || "").trim();
   const cleanName = (payload.name || "").trim();
@@ -3455,9 +3164,8 @@ function createOperationalHub(payload) {
   } else if (sLower.includes("bengal") || sLower.includes("odisha") || sLower.includes("bihar") || sLower.includes("assam")) {
     zone = "East";
   }
-  const slug = `${cleanCity.toLowerCase().replace(/[^a-z0-9]/g, "")}-${Date.now().toString(36)}`;
   const newHub = {
-    id: `hub-custom-${slug}`,
+    id: `hub-custom-${randomUUID()}`,
     state: cleanState,
     city: cleanCity,
     name: cleanName,
@@ -3469,9 +3177,12 @@ function createOperationalHub(payload) {
     isCustom: true,
     createdAt: (/* @__PURE__ */ new Date()).toISOString()
   };
-  customHubsCache.push(newHub);
-  persistCustomHubs();
-  return newHub;
+  const row = await prisma.operationalHubRecord.upsert({
+    where: { key: hubKey(newHub) },
+    update: {},
+    create: { id: newHub.id, key: hubKey(newHub), data: JSON.parse(JSON.stringify(newHub)) }
+  });
+  return { ...row.data, id: row.id };
 }
 function haversineKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
@@ -3481,8 +3192,8 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return Math.round(R * c * 10) / 10;
 }
-function findNearestOperationalHub(lat, lng) {
-  const allHubs = getAllOperationalHubs();
+async function findNearestOperationalHub(lat, lng, hubs) {
+  const allHubs = hubs ?? await getAllOperationalHubs();
   let closest = allHubs[0];
   let minDist = Infinity;
   for (const h of allHubs) {
@@ -4501,6 +4212,7 @@ function getDefaultZoneForState(stateName) {
 }
 
 // server/services/regionalService.ts
+import crypto6 from "node:crypto";
 var CUSTOM_REGIONS_FILE = path2.resolve(
   process.cwd(),
   "server/data/custom_regions.json"
@@ -4509,63 +4221,28 @@ var MIGRATION_HISTORY_FILE = path2.resolve(
   process.cwd(),
   "server/data/migration_history.json"
 );
-var customRegionsCache = [];
-var isRegionsLoaded = false;
-function ensureRegionsLoaded() {
-  if (isRegionsLoaded) return;
-  try {
-    if (fs2.existsSync(CUSTOM_REGIONS_FILE)) {
-      const raw = fs2.readFileSync(CUSTOM_REGIONS_FILE, "utf-8");
-      customRegionsCache = JSON.parse(raw);
-    } else {
-      customRegionsCache = [];
-    }
-  } catch (err) {
-    console.warn("[regionalService] Failed to load custom regions:", err);
-    customRegionsCache = [];
-  }
-  isRegionsLoaded = true;
+function readLegacyFile(file) {
+  if (!fs2.existsSync(file)) return [];
+  const rows = JSON.parse(fs2.readFileSync(file, "utf8"));
+  if (!Array.isArray(rows)) throw new Error("Invalid legacy operations data");
+  return rows;
 }
-function persistCustomRegions() {
-  try {
-    const dir = path2.dirname(CUSTOM_REGIONS_FILE);
-    if (!fs2.existsSync(dir)) fs2.mkdirSync(dir, { recursive: true });
-    fs2.writeFileSync(
-      CUSTOM_REGIONS_FILE,
-      JSON.stringify(customRegionsCache, null, 2),
-      "utf-8"
-    );
-  } catch (err) {
-    console.warn("[regionalService] Failed to persist custom regions:", err);
-  }
+var districtKey = (state, district) => `${state.trim().toLowerCase()}::${district.trim().toLowerCase()}`;
+async function saveRegion(db, region) {
+  const data = JSON.parse(JSON.stringify(region));
+  const row = await db.operationalRegionRecord.upsert({
+    where: { districtKey: districtKey(region.state, region.district) },
+    create: { id: region.id, districtKey: districtKey(region.state, region.district), data },
+    update: { data }
+  });
+  return { ...region, id: row.id };
 }
-function loadMigrationHistory() {
-  try {
-    if (fs2.existsSync(MIGRATION_HISTORY_FILE)) {
-      const raw = fs2.readFileSync(MIGRATION_HISTORY_FILE, "utf-8");
-      return JSON.parse(raw);
-    }
-  } catch (err) {
-    console.warn("[regionalService] Failed to load migration history:", err);
-  }
-  return [];
-}
-function saveMigrationHistory(history) {
-  try {
-    const dir = path2.dirname(MIGRATION_HISTORY_FILE);
-    if (!fs2.existsSync(dir)) fs2.mkdirSync(dir, { recursive: true });
-    fs2.writeFileSync(
-      MIGRATION_HISTORY_FILE,
-      JSON.stringify(history, null, 2),
-      "utf-8"
-    );
-  } catch (err) {
-    console.warn("[regionalService] Failed to persist migration history:", err);
-  }
-}
-async function getAllOperationalRegions() {
-  ensureRegionsLoaded();
-  const baselineHubs = getAllOperationalHubs();
+async function getAllOperationalRegions(db = prisma) {
+  const stored = await db.operationalRegionRecord.findMany();
+  const regionOverrides = stored.map((row) => ({ ...row.data, id: row.id }));
+  const keys = new Set(stored.map((row) => row.districtKey));
+  const legacy = readLegacyFile(CUSTOM_REGIONS_FILE).filter((region) => !keys.has(districtKey(region.state, region.district)));
+  const baselineHubs = await getAllOperationalHubs(db);
   const baselineRegions = baselineHubs.map((h) => ({
     id: h.id,
     state: h.state,
@@ -4582,21 +4259,21 @@ async function getAllOperationalRegions() {
     createdAt: h.createdAt || "2026-01-01T00:00:00.000Z",
     isCustom: !!h.isCustom
   }));
-  const combined = [...customRegionsCache];
+  const combined = [...regionOverrides, ...legacy];
   for (const b of baselineRegions) {
     if (!combined.some((c) => c.id === b.id)) {
       combined.push(b);
     }
   }
   try {
-    const opsAdmins = await prisma.user.findMany({
-      where: { role: "OPERATIONS_ADMIN" },
+    const opsAdmins = await db.user.findMany({
+      where: { role: "OPERATIONS_ADMIN", isActive: true },
       select: { id: true, name: true, email: true, phone: true, metadata: true }
     });
     for (const r of combined) {
-      if (!r.assignedAdminId) {
+      if (!r.assignedAdminId && !keys.has(districtKey(r.state, r.district))) {
         const matchingAdmin = opsAdmins.find((a) => {
-          const meta = getUserMeta(a.email || a.id);
+          const meta = metadataObject(a.metadata);
           return meta.assignedRegion?.id === r.id || meta.assignedRegion?.state === r.state && meta.assignedRegion?.district === r.district;
         });
         if (matchingAdmin) {
@@ -4627,170 +4304,76 @@ async function getAllOperationalRegions() {
   return Array.from(districtMap.values());
 }
 async function createOperationalRegion(payload) {
-  ensureRegionsLoaded();
-  const cleanState = (payload.state || "").trim();
-  const cleanDistrict = (payload.district || "").trim();
-  if (!cleanState) {
-    throw new Error("State is required to register an operational region.");
-  }
-  if (!cleanDistrict) {
-    throw new Error("District is required to register an operational region.");
-  }
-  const cleanName = (payload.name || `${cleanDistrict} (${cleanState}) Regional Belt`).trim();
-  const zone = payload.zone || getDefaultZoneForState(cleanState);
-  const slug = `${cleanDistrict.toLowerCase().replace(/[^a-z0-9]/g, "")}-${Date.now().toString(36).slice(-4)}`;
-  const regionId = `reg-${cleanState.slice(0, 2).toLowerCase()}-${slug}`;
-  let assignedAdminName = null;
-  let assignedAdminEmail = null;
-  let assignedAdminPhone = null;
-  if (payload.assignedAdminId) {
-    const admin = await prisma.user.findUnique({
-      where: { id: payload.assignedAdminId }
+  const state = (payload.state || "").trim();
+  const district = (payload.district || "").trim();
+  if (!state || !district) throw new Error("State and district are required");
+  return runLedgerTx(async (tx) => {
+    const previous = (await getAllOperationalRegions(tx)).find((region2) => districtKey(region2.state, region2.district) === districtKey(state, district));
+    const region = {
+      id: previous?.id ?? `reg-${crypto6.randomUUID()}`,
+      state,
+      district,
+      name: payload.name?.trim() || previous?.name || `${district} (${state}) Regional Belt`,
+      zone: payload.zone ?? previous?.zone ?? getDefaultZoneForState(state),
+      defaultMaxRadiusKm: Math.max(10, Math.min(150, Number(payload.defaultMaxRadiusKm) || previous?.defaultMaxRadiusKm || 35)),
+      pincodePrefixes: payload.pincodePrefixes ?? previous?.pincodePrefixes ?? [],
+      assignedAdminId: previous?.assignedAdminId ?? null,
+      assignedAdminName: previous?.assignedAdminName ?? null,
+      assignedAdminEmail: previous?.assignedAdminEmail ?? null,
+      assignedAdminPhone: previous?.assignedAdminPhone ?? null,
+      assignedAt: previous?.assignedAt ?? null,
+      status: "Active",
+      createdAt: previous?.createdAt ?? (/* @__PURE__ */ new Date()).toISOString(),
+      isCustom: true
+    };
+    const saved = await saveRegion(tx, region);
+    return payload.assignedAdminId ? assignRegionAdmin(saved.id, payload.assignedAdminId, tx) : saved;
+  });
+}
+async function assignRegionAdmin(regionId, adminId, transaction) {
+  const apply = async (tx) => {
+    const region = (await getAllOperationalRegions(tx)).find((row) => row.id === regionId);
+    if (!region) throw new Error("Operational region not found");
+    const admin = adminId ? await tx.user.findUnique({ where: { id: adminId } }) : null;
+    if (adminId && (!admin?.isActive || admin.role !== "OPERATIONS_ADMIN")) {
+      throw new Error("Choose an active Operations Admin");
+    }
+    if (region.assignedAdminId && region.assignedAdminId !== adminId) {
+      const previous = await tx.user.findUnique({ where: { id: region.assignedAdminId } });
+      if (previous) {
+        const previousMeta = metadataObject(previous.metadata);
+        if (previousMeta.assignedRegion?.id === regionId) {
+          const { assignedRegion, ...metadata } = previousMeta;
+          await tx.user.update({ where: { id: previous.id }, data: { metadata } });
+        }
+      }
+    }
+    const saved = await saveRegion(tx, {
+      ...region,
+      isCustom: true,
+      assignedAdminId: admin?.id ?? null,
+      assignedAdminName: admin?.name ?? null,
+      assignedAdminEmail: admin?.email ?? null,
+      assignedAdminPhone: admin?.phone ?? null,
+      assignedAt: admin ? (/* @__PURE__ */ new Date()).toISOString() : null
     });
     if (admin) {
-      assignedAdminName = admin.name;
-      assignedAdminEmail = admin.email;
-      assignedAdminPhone = admin.phone;
-    }
-  }
-  const existingIdx = customRegionsCache.findIndex(
-    (c) => c.state.toLowerCase() === cleanState.toLowerCase() && c.district.toLowerCase() === cleanDistrict.toLowerCase()
-  );
-  if (existingIdx !== -1) {
-    const existing = customRegionsCache[existingIdx];
-    existing.name = cleanName;
-    existing.zone = zone;
-    if (payload.assignedAdminId) {
-      existing.assignedAdminId = payload.assignedAdminId;
-      existing.assignedAdminName = assignedAdminName;
-      existing.assignedAdminEmail = assignedAdminEmail;
-      existing.assignedAdminPhone = assignedAdminPhone;
-      existing.assignedAt = (/* @__PURE__ */ new Date()).toISOString();
-    }
-    persistCustomRegions();
-    if (payload.assignedAdminId) {
-      saveUserMeta(payload.assignedAdminId, {
-        assignedRegion: {
-          id: existing.id,
-          state: existing.state,
-          district: existing.district,
-          name: existing.name,
-          zone: existing.zone
-        }
+      const { id, state, district, name, zone } = saved;
+      await tx.user.update({
+        where: { id: admin.id },
+        data: { metadata: { ...metadataObject(admin.metadata), assignedRegion: { id, state, district, name, zone } } }
+      });
+      await tx.gosala.updateMany({
+        where: { adminId: null, adminEmail: null, region: { equals: name, mode: "insensitive" } },
+        data: { adminId: admin.id, adminEmail: admin.email, adminName: admin.name }
       });
     }
-    return existing;
-  }
-  const newRegion = {
-    id: regionId,
-    state: cleanState,
-    district: cleanDistrict,
-    name: cleanName,
-    zone,
-    defaultMaxRadiusKm: Math.max(
-      10,
-      Math.min(150, Number(payload.defaultMaxRadiusKm) || 35)
-    ),
-    pincodePrefixes: Array.isArray(payload.pincodePrefixes) ? payload.pincodePrefixes.filter(Boolean) : [],
-    assignedAdminId: payload.assignedAdminId || null,
-    assignedAdminName,
-    assignedAdminEmail,
-    assignedAdminPhone,
-    assignedAt: payload.assignedAdminId ? (/* @__PURE__ */ new Date()).toISOString() : null,
-    status: "Active",
-    createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-    isCustom: true
+    return saved;
   };
-  customRegionsCache.unshift(newRegion);
-  persistCustomRegions();
-  if (payload.assignedAdminId) {
-    saveUserMeta(payload.assignedAdminId, {
-      assignedRegion: {
-        id: newRegion.id,
-        state: newRegion.state,
-        district: newRegion.district,
-        name: newRegion.name,
-        zone: newRegion.zone
-      }
-    });
-  }
-  return newRegion;
-}
-async function assignRegionAdmin(regionId, adminId) {
-  ensureRegionsLoaded();
-  let region = customRegionsCache.find((r) => r.id === regionId);
-  if (!region) {
-    const all = await getAllOperationalRegions();
-    const baseline = all.find((r) => r.id === regionId);
-    if (!baseline) {
-      throw new Error(`Operational Region ${regionId} not found`);
-    }
-    region = { ...baseline, isCustom: true };
-    customRegionsCache.push(region);
-  }
-  const prevAdminId = region.assignedAdminId;
-  if (prevAdminId && prevAdminId !== adminId) {
-    saveUserMeta(prevAdminId, { assignedRegion: void 0 });
-  }
-  if (adminId) {
-    const admin = await prisma.user.findUnique({
-      where: { id: adminId }
-    });
-    if (!admin) {
-      throw new Error(`Operational Admin ${adminId} not found`);
-    }
-    if (admin.role !== "OPERATIONS_ADMIN") {
-      throw new Error("Target user is not an Operations Admin");
-    }
-    region.assignedAdminId = admin.id;
-    region.assignedAdminName = admin.name;
-    region.assignedAdminEmail = admin.email;
-    region.assignedAdminPhone = admin.phone;
-    region.assignedAt = (/* @__PURE__ */ new Date()).toISOString();
-    saveUserMeta(admin.email, {
-      assignedRegion: {
-        id: region.id,
-        state: region.state,
-        district: region.district,
-        name: region.name,
-        zone: region.zone
-      }
-    });
-    saveUserMeta(admin.id, {
-      assignedRegion: {
-        id: region.id,
-        state: region.state,
-        district: region.district,
-        name: region.name,
-        zone: region.zone
-      }
-    });
-    await prisma.gosala.updateMany({
-      where: {
-        OR: [
-          { region: { contains: region.name, mode: "insensitive" } },
-          { region: { contains: region.district, mode: "insensitive" } }
-        ]
-      },
-      data: {
-        adminId: admin.id,
-        adminEmail: admin.email,
-        adminName: admin.name
-      }
-    }).catch(() => {
-    });
-  } else {
-    region.assignedAdminId = null;
-    region.assignedAdminName = null;
-    region.assignedAdminEmail = null;
-    region.assignedAdminPhone = null;
-    region.assignedAt = null;
-  }
-  persistCustomRegions();
-  return region;
+  return transaction ? apply(transaction) : runLedgerTx(apply);
 }
 async function getAllOperationalAdmins() {
-  const [users, allGosalas, allBookings, allRegions] = await Promise.all([
+  const [users, allGosalas, allBookings, allRegions, payoutAccounts] = await Promise.all([
     prisma.user.findMany({
       where: { role: "OPERATIONS_ADMIN" },
       include: {
@@ -4810,10 +4393,15 @@ async function getAllOperationalAdmins() {
         bookingDate: true
       }
     }).catch(() => []),
-    getAllOperationalRegions()
+    getAllOperationalRegions(),
+    prisma.payoutAccount.findMany({
+      where: { isActive: true, usableFrom: { lte: /* @__PURE__ */ new Date() } },
+      select: { userId: true, holderName: true, accountLast4: true },
+      orderBy: { createdAt: "desc" }
+    })
   ]);
   return users.map((u) => {
-    const meta = getUserMeta(u.email || u.id);
+    const meta = metadataObject(u.metadata);
     const userEmail = (u.email || "").toLowerCase().trim();
     const assignedGosalaList = allGosalas.filter((g) => {
       const gMeta = g.metadata && typeof g.metadata === "object" ? g.metadata : getGosalaMeta(g.id, g.name);
@@ -4830,16 +4418,14 @@ async function getAllOperationalAdmins() {
     if (!assignedRegion && meta.assignedRegion) {
       assignedRegion = allRegions.find((r) => r.id === meta.assignedRegion?.id);
     }
-    const defaultBank = {
-      accountHolder: u.name,
-      bankName: "State Bank of India",
-      accountNumber: "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u20224819",
-      ifscCode: "SBIN0001042",
-      upiId: `${(u.email || "admin").split("@")[0]}@sbi`,
-      branchName: "Regional Operations Branch",
+    const payout = payoutAccounts.find((account) => account.userId === u.id);
+    const bankDetails = payout ? {
+      accountHolder: payout.holderName,
+      bankName: "Wallet payout account",
+      accountNumber: payout.accountLast4 ? `****${payout.accountLast4}` : "",
+      ifscCode: "",
       isVerified: true
-    };
-    const bankDetails = meta.bankDetails || defaultBank;
+    } : void 0;
     return {
       id: u.id,
       uniqueId: u.uniqueId || `GMA-OPS-${u.id.slice(0, 4).toUpperCase()}`,
@@ -4887,33 +4473,18 @@ async function createOperationalAdmin(payload, operator) {
     operator
   );
   const userId = session.user.id;
-  const userEmail = session.user.email;
-  const bankDetails = {
-    accountHolder: payload.bankDetails?.accountHolder || payload.name,
-    bankName: payload.bankDetails?.bankName || "State Bank of India",
-    accountNumber: payload.bankDetails?.accountNumber || `9102${Math.floor(1e7 + Math.random() * 9e7)}`,
-    ifscCode: (payload.bankDetails?.ifscCode || "SBIN0001042").toUpperCase(),
-    upiId: payload.bankDetails?.upiId || `${userEmail.split("@")[0]}@okhdfcbank`,
-    branchName: payload.bankDetails?.branchName || "Regional Central Hub",
-    isVerified: true
-  };
-  saveUserMeta(userEmail, {
-    bankDetails,
-    adminData: {
-      adminId: session.user.uniqueId || `GMA-OPS-${userId.slice(0, 4)}`,
-      designation: payload.designation || "Regional Operations Officer",
-      department: payload.department || "Regional Gaushala Operations Hub",
-      authorityLevel: "OPERATIONS_ADMIN"
-    }
-  });
-  saveUserMeta(userId, {
-    bankDetails,
-    adminData: {
-      adminId: session.user.uniqueId || `GMA-OPS-${userId.slice(0, 4)}`,
-      designation: payload.designation || "Regional Operations Officer",
-      department: payload.department || "Regional Gaushala Operations Hub",
-      authorityLevel: "OPERATIONS_ADMIN"
-    }
+  const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
+  await prisma.user.update({
+    where: { id: userId },
+    data: { metadata: {
+      ...metadataObject(user.metadata),
+      adminData: {
+        adminId: session.user.uniqueId,
+        designation: payload.designation || "Regional Operations Officer",
+        department: payload.department || "Regional Gaushala Operations Hub",
+        authorityLevel: "OPERATIONS_ADMIN"
+      }
+    } }
   });
   let assignedRegion = null;
   if (payload.assignedRegionId) {
@@ -4931,7 +4502,6 @@ async function createOperationalAdmin(payload, operator) {
     assignedRegion,
     assignedRegionId: assignedRegion?.id || null,
     assignedRegionName: assignedRegion?.name || null,
-    bankDetails,
     assignedGosalaNames: [],
     assignedGosalaCount: 0,
     assignedManagerCount: 0,
@@ -4944,133 +4514,85 @@ async function createOperationalAdmin(payload, operator) {
 }
 async function executeDataMigration(payload, operator) {
   const { sourceAdminId, targetAdminId } = payload;
-  if (!sourceAdminId || !targetAdminId) {
-    throw new Error("Both source and target Operational Admins are required for migration.");
+  if (!sourceAdminId || !targetAdminId || sourceAdminId === targetAdminId) {
+    throw new Error("Choose two different Operations Admins");
   }
-  if (sourceAdminId === targetAdminId) {
-    throw new Error("Cannot migrate data to the same Operational Admin. Source and target must be distinct.");
-  }
-  const [sourceAdmin, targetAdmin] = await Promise.all([
-    prisma.user.findUnique({ where: { id: sourceAdminId } }),
-    prisma.user.findUnique({ where: { id: targetAdminId } })
-  ]);
-  if (!sourceAdmin) {
-    throw new Error(`Source Operational Admin (${sourceAdminId}) not found`);
-  }
-  if (!targetAdmin) {
-    throw new Error(`Target Operational Admin (${targetAdminId}) not found`);
-  }
-  if (!targetAdmin.isActive) {
-    throw new Error("Target Operational Admin must be active to accept data migration.");
-  }
-  const sourceEmail = (sourceAdmin.email || "").toLowerCase().trim();
-  const targetEmail = (targetAdmin.email || "").toLowerCase().trim();
-  const allGosalas = await prisma.gosala.findMany();
-  const transferredGosalaNames = [];
-  for (const g of allGosalas) {
-    const meta = g.metadata && typeof g.metadata === "object" ? g.metadata : getGosalaMeta(g.id, g.name);
-    const govEmail = (g.adminEmail || meta.governingAdminEmail || meta.adminEmail || "").toLowerCase().trim();
-    const isGoverned = g.adminId && g.adminId === sourceAdmin.id || govEmail && govEmail === sourceEmail;
-    if (isGoverned) {
-      transferredGosalaNames.push(g.name);
-      await prisma.gosala.update({
-        where: { id: g.id },
-        data: {
-          adminId: targetAdmin.id,
-          adminEmail: targetAdmin.email,
-          adminName: targetAdmin.name
-        }
-      });
-      saveGosalaMeta(g.id, {
-        governingAdminEmail: targetAdmin.email,
-        governingAdminName: targetAdmin.name,
-        adminId: targetAdmin.id
-      });
-      saveGosalaMeta(g.name, {
-        governingAdminEmail: targetAdmin.email,
-        governingAdminName: targetAdmin.name,
-        adminId: targetAdmin.id
-      });
+  return runLedgerTx(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM users WHERE id IN (${sourceAdminId}, ${targetAdminId}) ORDER BY id FOR UPDATE`;
+    const [source, target] = await Promise.all([
+      tx.user.findUnique({ where: { id: sourceAdminId } }),
+      tx.user.findUnique({ where: { id: targetAdminId } })
+    ]);
+    if (source?.role !== "OPERATIONS_ADMIN" || target?.role !== "OPERATIONS_ADMIN" || !target.isActive) {
+      throw new Error("Choose a valid source and an active Operations Admin as the target");
     }
-  }
-  let transferredManagersCount = 0;
-  const managerAssignments = await prisma.gosalaManagerAssignment.findMany({
-    include: { gosala: true }
-  });
-  for (const ma of managerAssignments) {
-    if (transferredGosalaNames.includes(ma.gosala.name)) {
-      transferredManagersCount += 1;
-    }
-  }
-  let transferredBookingsCount = 0;
-  const bookings = await prisma.booking.findMany();
-  for (const b of bookings) {
-    if (transferredGosalaNames.includes(b.gosalaName)) {
-      transferredBookingsCount += 1;
-      await prisma.booking.update({
-        where: { id: b.id },
-        data: {
-          adminRemark: `[MIGRATION] Portfolio transferred to ${targetAdmin.name} (${targetAdmin.email}) on ${(/* @__PURE__ */ new Date()).toLocaleDateString()}`
-        }
-      }).catch(() => {
-      });
-    }
-  }
-  let regionName = "Transferred Regional Territory";
-  let regionId;
-  if (payload.transferRegion !== false) {
-    const allRegions = await getAllOperationalRegions();
-    const sourceRegion = allRegions.find((r) => r.assignedAdminId === sourceAdmin.id);
-    if (sourceRegion) {
-      regionName = sourceRegion.name;
-      regionId = sourceRegion.id;
-      await assignRegionAdmin(sourceRegion.id, targetAdmin.id);
-    }
-  }
-  if (payload.targetBankDetails) {
-    saveUserMeta(targetAdmin.email, { bankDetails: payload.targetBankDetails });
-    saveUserMeta(targetAdmin.id, { bankDetails: payload.targetBankDetails });
-  }
-  const shouldDeactivate = payload.deactivateSource !== false;
-  if (shouldDeactivate) {
-    await prisma.user.update({
-      where: { id: sourceAdmin.id },
-      data: { isActive: false }
+    const sourceRegion = (await getAllOperationalRegions(tx)).find((row) => row.assignedAdminId === source.id);
+    const transferRegion = payload.transferRegion !== false && Boolean(sourceRegion);
+    const gosalas = await tx.gosala.findMany({
+      where: { OR: [{ adminId: source.id }, { adminId: null, adminEmail: { equals: source.email, mode: "insensitive" } }] }
     });
-  }
-  saveUserMeta(sourceAdmin.email, { assignedRegion: void 0 });
-  saveUserMeta(sourceAdmin.id, { assignedRegion: void 0 });
-  const certId = `MIG-${Date.now().toString(36).toUpperCase()}-${Math.floor(1e3 + Math.random() * 9e3)}`;
-  const targetMeta = getUserMeta(targetAdmin.email || targetAdmin.id);
-  const targetBank = targetMeta.bankDetails || payload.targetBankDetails;
-  const certificate = {
-    id: certId,
-    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-    sourceAdminId: sourceAdmin.id,
-    sourceAdminName: sourceAdmin.name,
-    sourceAdminEmail: sourceAdmin.email,
-    targetAdminId: targetAdmin.id,
-    targetAdminName: targetAdmin.name,
-    targetAdminEmail: targetAdmin.email,
-    regionId,
-    regionName,
-    transferredGosalas: transferredGosalaNames,
-    transferredManagersCount: Math.max(transferredManagersCount, transferredGosalaNames.length),
-    transferredBookingsCount,
-    sourceDeactivated: shouldDeactivate,
-    bankingHandoverStatus: "COMPLETED",
-    targetBankDetailsSummary: targetBank ? `${targetBank.bankName} - A/C \u2022\u2022\u2022\u2022${(targetBank.accountNumber || "").slice(-4)} (${targetBank.ifscCode})` : "Default Verified Settlement Account",
-    operatorRole: operator?.role || "SUPER_ADMIN",
-    operatorName: operator?.name || "The Captain (Super Admin)",
-    notes: payload.notes || "Official administrative portfolio handover & banking separation execution."
-  };
-  const history = loadMigrationHistory();
-  history.unshift(certificate);
-  saveMigrationHistory(history);
-  return { ok: true, certificate };
+    if (!gosalas.length && !transferRegion) throw new Error("The source admin has no portfolio to transfer");
+    for (const gosala of gosalas) {
+      const meta = metadataObject(gosala.metadata);
+      const acting = meta.isActingManager && (!meta.managerId || meta.managerId === source.id);
+      await tx.gosala.update({
+        where: { id: gosala.id, updatedAt: gosala.updatedAt },
+        data: {
+          adminId: target.id,
+          adminEmail: target.email,
+          adminName: target.name,
+          metadata: {
+            ...meta,
+            adminId: target.id,
+            adminName: target.name,
+            adminEmail: target.email,
+            governingAdminName: target.name,
+            governingAdminEmail: target.email,
+            governingAdminRole: "admin",
+            ...acting ? { managerId: target.id, managerName: `${target.name} (Acting Manager)` } : {}
+          }
+        }
+      });
+    }
+    const gosalaIds = gosalas.map((row) => row.id);
+    const [transferredManagersCount, transferredBookingsCount, payout] = await Promise.all([
+      tx.gosalaManagerAssignment.count({ where: { gosalaId: { in: gosalaIds } } }),
+      tx.booking.count({ where: { gosalaId: { in: gosalaIds } } }),
+      tx.payoutAccount.findFirst({ where: { userId: target.id, isActive: true, usableFrom: { lte: /* @__PURE__ */ new Date() } } })
+    ]);
+    if (transferRegion && sourceRegion) await assignRegionAdmin(sourceRegion.id, target.id, tx);
+    const sourceDeactivated = payload.deactivateSource !== false;
+    if (sourceDeactivated) await tx.user.update({ where: { id: source.id }, data: { isActive: false } });
+    const certificate = {
+      id: `MIG-${crypto6.randomUUID()}`,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      sourceAdminId: source.id,
+      sourceAdminName: source.name,
+      sourceAdminEmail: source.email,
+      targetAdminId: target.id,
+      targetAdminName: target.name,
+      targetAdminEmail: target.email,
+      ...transferRegion && sourceRegion ? { regionId: sourceRegion.id } : {},
+      regionName: transferRegion && sourceRegion ? sourceRegion.name : "Gaushala portfolio",
+      transferredGosalas: gosalas.map((row) => row.name),
+      transferredManagersCount,
+      transferredBookingsCount,
+      sourceDeactivated,
+      bankingHandoverStatus: payout ? "COMPLETED" : "PENDING_VERIFICATION",
+      targetBankDetailsSummary: payout?.accountLast4 ? `Account ending in ${payout.accountLast4}` : payout ? "Wallet payout account" : "Wallet payout account pending",
+      operatorRole: operator?.role || "super_admin",
+      operatorName: operator?.name || "Super Admin",
+      notes: payload.notes
+    };
+    await tx.operationalMigrationRecord.create({ data: { id: certificate.id, data: JSON.parse(JSON.stringify(certificate)) } });
+    return { ok: true, certificate };
+  });
 }
-function getMigrationHistory() {
-  return loadMigrationHistory();
+async function getMigrationHistory() {
+  const rows = await prisma.operationalMigrationRecord.findMany({ orderBy: { createdAt: "desc" } });
+  const ids = new Set(rows.map((row) => row.id));
+  const legacy = readLegacyFile(MIGRATION_HISTORY_FILE).filter((row) => !ids.has(row.id));
+  return [...rows.map((row) => row.data), ...legacy];
 }
 
 // server/services/googlePlacesService.ts
@@ -5164,7 +4686,7 @@ async function resolveGoogleMapsLinkOrCoords(input) {
   if (!cleanInput) return null;
   const directCoords = parseRawCoordinates(cleanInput);
   if (directCoords) {
-    const nearest = findNearestOperationalHub(directCoords.lat, directCoords.lng);
+    const nearest = await findNearestOperationalHub(directCoords.lat, directCoords.lng);
     return {
       id: `coord-${directCoords.lat.toFixed(4)}-${directCoords.lng.toFixed(4)}`,
       name: `Gaushala Premise (${directCoords.lat.toFixed(4)}, ${directCoords.lng.toFixed(4)})`,
@@ -5187,7 +4709,7 @@ async function resolveGoogleMapsLinkOrCoords(input) {
     const coords = extractCoordsFromGoogleUrl(targetUrl);
     const placeName = extractPlaceNameFromGoogleUrl(targetUrl);
     if (coords) {
-      const nearest = findNearestOperationalHub(coords.lat, coords.lng);
+      const nearest = await findNearestOperationalHub(coords.lat, coords.lng);
       const name = placeName || "Custom Gaushala from Google Maps";
       const address = placeName ? `${placeName}, ${nearest.hub.city}, ${nearest.hub.state}` : `Google Maps Pin: ${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)} (${nearest.hub.city}, ${nearest.hub.state})`;
       return {
@@ -5222,10 +4744,11 @@ async function searchGooglePlacesApi(query, apiKey) {
     if (!res.ok) return [];
     const data = await res.json();
     if (!Array.isArray(data.results)) return [];
-    return data.results.slice(0, 5).map((p) => {
-      const lat = p.geometry?.location?.lat || 17.4156;
-      const lng = p.geometry?.location?.lng || 78.4358;
-      const nearest = findNearestOperationalHub(lat, lng);
+    const hubs = await getAllOperationalHubs();
+    const places = data.results.filter((place) => Number.isFinite(place.geometry?.location?.lat) && Number.isFinite(place.geometry?.location?.lng));
+    return await Promise.all(places.slice(0, 5).map(async (p) => {
+      const { lat, lng } = p.geometry.location;
+      const nearest = await findNearestOperationalHub(lat, lng, hubs);
       return {
         id: `gplaces-${p.place_id}`,
         name: p.name,
@@ -5239,7 +4762,7 @@ async function searchGooglePlacesApi(query, apiKey) {
         hubName: nearest.hub.name,
         suggestedRegion: `${nearest.hub.name} (${nearest.hub.city}, ${nearest.hub.state})`
       };
-    });
+    }));
   } catch (err) {
     console.warn("Google Places API search failed:", err);
     return [];
@@ -5247,7 +4770,7 @@ async function searchGooglePlacesApi(query, apiKey) {
 }
 
 // server/walletRoutes.ts
-import crypto8 from "node:crypto";
+import crypto9 from "node:crypto";
 
 // server/services/settlementService.ts
 var BP_TOTAL = 1e4;
@@ -5260,7 +4783,7 @@ function computeShares(grossPaise, taxPaise, platformBp, managerBp) {
     throw new LedgerError("Tax cannot exceed the amount paid", "INVALID");
   }
   const adminBp = BP_TOTAL - platformBp - managerBp;
-  if (platformBp < 0 || managerBp < 0 || adminBp < 0) {
+  if (!Number.isInteger(platformBp) || !Number.isInteger(managerBp) || platformBp < 0 || managerBp < 0 || adminBp < 0) {
     throw new LedgerError("Platform and manager percentages cannot add up to more than 100%", "INVALID");
   }
   const net = grossPaise - taxPaise;
@@ -5305,35 +4828,57 @@ async function getManagerBpFor(gosalaId, db = prisma) {
   const def = await db.splitPolicy.findUnique({ where: { policyKey: "DEFAULT" } });
   return { managerBp: def?.managerBp ?? DEFAULT_MANAGER_BP, policyKey: "DEFAULT", isDefault: true };
 }
-async function recordBookingPayment(booking) {
-  await ensureSystemWallets();
-  const cfg = await getWalletConfig();
-  let platformBp = cfg.platformBp;
-  try {
-    const g = await prisma.gosala.findFirst({
-      where: {
-        OR: [
-          ...booking.gosalaId ? [{ id: booking.gosalaId }] : [],
-          ...booking.gosalaName ? [{ name: booking.gosalaName }] : []
-        ]
-      },
-      select: { commissionValue: true }
-    });
-    if (g && g.commissionValue !== null && g.commissionValue !== void 0) {
-      platformBp = Math.round(Number(g.commissionValue) * 100);
-    }
-  } catch {
-  }
-  const policy = await getManagerBpFor(booking.gosalaId);
-  const grossPaise = BigInt(Math.round(booking.totalAmount * 100));
-  const taxPaise = BigInt(Math.round(booking.taxFee * 100));
-  const effectiveManagerBp = Math.min(policy.managerBp, Math.max(0, BP_TOTAL - platformBp));
-  const shares = computeShares(grossPaise, taxPaise, platformBp, effectiveManagerBp);
-  const paidAt = booking.paymentCapturedAt ?? booking.createdAt ?? /* @__PURE__ */ new Date();
-  const source = booking.paymentProvider === "WALLET" ? "WALLET" : "RAZORPAY";
-  return runLedgerTx(async (tx) => {
+function isFixedCommission(type) {
+  return type?.toLowerCase() === "fixed_per_booking" || type?.toLowerCase() === "fixed";
+}
+function getPlatformBpFor(gosala, defaultPlatformBp) {
+  if (isFixedCommission(gosala?.commissionType)) return 0;
+  const value = gosala?.commissionValue;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100 ? Math.round(value * 100) : defaultPlatformBp;
+}
+async function recordBookingPayment(booking, transaction) {
+  const record = async (tx) => {
     const existing = await tx.bookingSettlement.findUnique({ where: { bookingId: booking.id } });
     if (existing) return { created: false, settlementId: existing.id };
+    const cfg = await getWalletConfig(tx);
+    const policy = await getManagerBpFor(booking.gosalaId, tx);
+    const grossPaise = BigInt(Math.round(booking.totalAmount * 100));
+    const taxPaise = BigInt(Math.round(booking.taxFee * 100));
+    const net = grossPaise - taxPaise;
+    if (grossPaise < 0n || taxPaise < 0n || net < 0n) {
+      throw new LedgerError("Tax cannot exceed the amount paid", "INVALID");
+    }
+    const gosala = booking.commissionRupees === void 0 ? await tx.gosala.findUnique({
+      where: { id: booking.gosalaId },
+      select: { commissionType: true, commissionValue: true }
+    }) : null;
+    const commissionRupees = booking.commissionRupees ?? (isFixedCommission(gosala?.commissionType) ? gosala?.commissionValue ?? 400 : void 0);
+    let shares;
+    if (commissionRupees === void 0) {
+      const platformBp = getPlatformBpFor(gosala, cfg.platformBp);
+      const managerBp = Math.min(policy.managerBp, BP_TOTAL - platformBp);
+      shares = computeShares(grossPaise, taxPaise, platformBp, managerBp);
+    } else {
+      const commissionPaise = BigInt(Math.round(commissionRupees * 100));
+      const platformPaise = commissionPaise < 0n ? 0n : commissionPaise > net ? net : commissionPaise;
+      const platformBp = net === 0n ? 0 : Number((platformPaise * BigInt(BP_TOTAL) + net / 2n) / net);
+      const managerBp = Math.min(policy.managerBp, BP_TOTAL - platformBp);
+      const requestedManagerPaise = net * BigInt(policy.managerBp) / BigInt(BP_TOTAL);
+      const remainingPaise = net - platformPaise;
+      const managerPaise = requestedManagerPaise > remainingPaise ? remainingPaise : requestedManagerPaise;
+      shares = {
+        grossPaise,
+        taxPaise,
+        platformPaise,
+        managerPaise,
+        platformBp,
+        managerBp,
+        adminPaise: net - platformPaise - managerPaise,
+        adminBp: BP_TOTAL - platformBp - managerBp
+      };
+    }
+    const paidAt = booking.paymentCapturedAt ?? booking.createdAt ?? /* @__PURE__ */ new Date();
+    const source = booking.paymentProvider === "WALLET" ? "WALLET" : "RAZORPAY";
     if (grossPaise > 0n) {
       const escrow = await getSystemWallet(tx, "ESCROW");
       await postEntry(tx, {
@@ -5369,7 +4914,8 @@ async function recordBookingPayment(booking) {
       }
     });
     return { created: true, settlementId: row.id };
-  });
+  };
+  return transaction ? record(transaction) : runLedgerTx(record);
 }
 async function backfillSettlements() {
   const have = await prisma.bookingSettlement.findMany({ select: { bookingId: true } });
@@ -5391,6 +4937,7 @@ async function backfillSettlements() {
       customerId: b.customerId,
       totalAmount: b.totalAmount,
       taxFee: b.taxFee,
+      commissionRupees: b.commissionSnapshot || b.commissionAmount || (b.commissionPct === 0 ? 0 : void 0),
       paymentProvider: b.paymentProvider,
       paymentCapturedAt: b.paymentCapturedAt,
       createdAt: b.createdAt
@@ -5430,101 +4977,27 @@ async function recipientsFor(tx, gosalaId) {
     });
   }
   if (!gosala) throw new LedgerError("Gaushala for this booking no longer exists", "INVALID");
-  const adminCandidateIds = [];
-  if (gosala.adminId) adminCandidateIds.push(gosala.adminId);
-  if (gosala.adminEmail) {
-    const adminUser = await tx.user.findFirst({
-      where: { email: { equals: gosala.adminEmail, mode: "insensitive" } },
-      select: { id: true }
-    });
-    if (adminUser) adminCandidateIds.push(adminUser.id);
-  }
-  if (gosala.metadata && typeof gosala.metadata === "object") {
-    const meta = gosala.metadata;
-    if (meta.adminId) adminCandidateIds.push(meta.adminId);
-    if (meta.governingAdminEmail) {
-      const adminUser = await tx.user.findFirst({
-        where: { email: { equals: meta.governingAdminEmail, mode: "insensitive" } },
-        select: { id: true }
-      });
-      if (adminUser) adminCandidateIds.push(adminUser.id);
-    }
-  }
-  const validAdminUsers = await tx.user.findMany({
+  const metadata = gosala.metadata && typeof gosala.metadata === "object" ? gosala.metadata : {};
+  const adminId = gosala.adminId || metadata.adminId;
+  const adminEmail = gosala.adminEmail || metadata.governingAdminEmail;
+  const admin = await tx.user.findFirst({
     where: {
-      OR: [
-        { id: { in: adminCandidateIds } },
-        { uniqueId: { in: adminCandidateIds } }
-      ],
-      isActive: true
+      isActive: true,
+      role: { in: ["OPERATIONS_ADMIN", "SUPER_ADMIN"] },
+      OR: adminId ? [{ id: adminId }, { uniqueId: adminId }] : adminEmail ? [{ email: { equals: adminEmail, mode: "insensitive" } }] : []
     },
     select: { id: true }
   });
-  let adminIds = validAdminUsers.map((u) => u.id);
-  const managerCandidateIds = [];
-  if (gosala.managerId) managerCandidateIds.push(gosala.managerId);
-  if (gosala.managerEmail) {
-    const mgrUser = await tx.user.findFirst({
-      where: { email: { equals: gosala.managerEmail, mode: "insensitive" } },
-      select: { id: true }
-    });
-    if (mgrUser) managerCandidateIds.push(mgrUser.id);
-  }
   const assignments = await tx.gosalaManagerAssignment.findMany({
-    where: { gosalaId: gosala.id, status: "Active" },
-    orderBy: { assignedAt: "asc" }
+    where: { gosalaId: gosala.id, status: "Active", user: { isActive: true, role: "GOSALA_MANAGER" } },
+    orderBy: [{ assignedAt: "asc" }, { userId: "asc" }],
+    select: { userId: true }
   });
-  for (const a of assignments) {
-    if (a.userId) managerCandidateIds.push(a.userId);
+  const managers = assignments.map((assignment) => assignment.userId);
+  if (!managers.length && metadata.isActingManager && admin && (!metadata.managerId || metadata.managerId === admin.id)) {
+    managers.push(admin.id);
   }
-  if (gosala.metadata && typeof gosala.metadata === "object") {
-    const meta = gosala.metadata;
-    if (meta.managerId) managerCandidateIds.push(meta.managerId);
-    if (meta.managerName) {
-      const mgrUser = await tx.user.findFirst({
-        where: { name: { equals: meta.managerName, mode: "insensitive" }, role: "GOSALA_MANAGER" },
-        select: { id: true }
-      });
-      if (mgrUser) managerCandidateIds.push(mgrUser.id);
-    }
-  }
-  const validManagerUsers = await tx.user.findMany({
-    where: {
-      OR: [
-        { id: { in: managerCandidateIds } },
-        { uniqueId: { in: managerCandidateIds } }
-      ],
-      isActive: true
-    },
-    select: { id: true }
-  });
-  let managerIds = validManagerUsers.map((u) => u.id);
-  if (managerIds.length === 0 && adminIds.length > 0) {
-    managerIds = [...adminIds];
-  }
-  if (adminIds.length === 0 && managerIds.length > 0) {
-    adminIds = [...managerIds];
-  }
-  if (adminIds.length === 0 || managerIds.length === 0) {
-    const fallbackOpsAdmin = await tx.user.findFirst({
-      where: {
-        OR: [
-          { role: { in: ["OPERATIONS_ADMIN", "SUPER_ADMIN"] } },
-          { email: { in: ["superadmin@gomaa.in", "admin@gomaa.in", "opsadmin@gmail.com"] } }
-        ],
-        isActive: true
-      },
-      orderBy: { createdAt: "asc" },
-      select: { id: true }
-    });
-    if (fallbackOpsAdmin) {
-      if (adminIds.length === 0) adminIds.push(fallbackOpsAdmin.id);
-      if (managerIds.length === 0) managerIds.push(fallbackOpsAdmin.id);
-    }
-  }
-  adminIds = Array.from(new Set(adminIds.filter(Boolean)));
-  managerIds = Array.from(new Set(managerIds.filter(Boolean)));
-  return { gosala, admins: adminIds, managers: managerIds };
+  return { gosala, admins: admin ? [admin.id] : [], managers };
 }
 async function approveSettlement(settlementId, actor, note) {
   await ensureSystemWallets();
@@ -5538,19 +5011,20 @@ async function approveSettlement(settlementId, actor, note) {
         "CONFLICT"
       );
     }
+    if (s.status === "HELD" && s.eligibleAt > /* @__PURE__ */ new Date()) {
+      throw new LedgerError(`Not ready yet. Eligible from ${s.eligibleAt.toISOString()}`, "CONFLICT");
+    }
     const booking = await tx.booking.findUnique({ where: { id: s.bookingId }, select: { status: true } });
     if (booking && (booking.status === "REJECTED" || booking.status === "CANCELLED")) {
       throw new LedgerError(`Booking was ${booking.status.toLowerCase()}. Refund it instead of releasing it.`, "CONFLICT");
     }
     const { gosala, admins, managers } = await recipientsFor(tx, s.gosalaId);
-    const policy = await getManagerBpFor(s.gosalaId, tx);
-    const cfg = await getWalletConfig(tx);
-    let platformBp = s.platformBp || cfg.platformBp;
-    if (gosala && gosala.commissionValue !== null && gosala.commissionValue !== void 0) {
-      platformBp = Math.round(Number(gosala.commissionValue) * 100);
+    if (s.adminPaise > 0n && !admins.length) {
+      throw new LedgerError("Gaushala has no Operations Admin assigned to receive earnings", "CONFLICT");
     }
-    const effectiveManagerBp = Math.min(policy.managerBp, Math.max(0, BP_TOTAL - platformBp));
-    const currentShares = computeShares(s.grossPaise, s.taxPaise, platformBp, effectiveManagerBp);
+    if (s.managerPaise > 0n && !managers.length) {
+      throw new LedgerError("Gaushala has no active manager assigned to receive earnings", "CONFLICT");
+    }
     const claimed = await tx.bookingSettlement.updateMany({
       where: { id: s.id, status: { in: ["READY_FOR_APPROVAL", "HELD"] } },
       data: { status: "RELEASED" }
@@ -5561,7 +5035,7 @@ async function approveSettlement(settlementId, actor, note) {
     const platform = await getSystemWallet(tx, "PLATFORM");
     const tax = await getSystemWallet(tx, "TAX");
     const base = { groupId, bookingId: s.bookingId, referenceId: s.bookingId };
-    const entries = [
+    const entries = s.grossPaise > 0n ? [
       {
         ...base,
         walletId: escrow.id,
@@ -5571,22 +5045,22 @@ async function approveSettlement(settlementId, actor, note) {
         idempotencyKey: `${groupId}:escrow`,
         description: `Released from escrow for ${s.bookingId}`
       }
-    ];
+    ] : [];
     if (s.taxPaise > 0n) {
       entries.push({ ...base, walletId: tax.id, type: "CREDIT", amountPaise: s.taxPaise, purpose: "TAX_COLLECTED", idempotencyKey: `${groupId}:tax`, description: `Tax collected on ${s.bookingId}` });
     }
-    if (currentShares.platformPaise > 0n) {
-      entries.push({ ...base, walletId: platform.id, type: "CREDIT", amountPaise: currentShares.platformPaise, purpose: "PLATFORM_FEE", idempotencyKey: `${groupId}:platform`, description: `Platform commission on ${s.bookingId}` });
+    if (s.platformPaise > 0n) {
+      entries.push({ ...base, walletId: platform.id, type: "CREDIT", amountPaise: s.platformPaise, purpose: "PLATFORM_FEE", idempotencyKey: `${groupId}:platform`, description: `Platform commission on ${s.bookingId}` });
     }
-    for (const [uid, amt] of splitEqually(currentShares.adminPaise, admins)) {
+    for (const [uid, amt] of splitEqually(s.adminPaise, admins)) {
       if (amt <= 0n) continue;
       const w = await getUserWallet(tx, uid);
-      entries.push({ ...base, walletId: w.id, type: "CREDIT", amountPaise: amt, purpose: "SETTLEMENT_RELEASE", idempotencyKey: `${groupId}:admin:${uid}`, description: `Admin share (${currentShares.adminBp / 100}%) for ${s.bookingId}`, metadata: { role: "ADMIN", gosala: gosala.name } });
+      entries.push({ ...base, walletId: w.id, type: "CREDIT", amountPaise: amt, purpose: "SETTLEMENT_RELEASE", idempotencyKey: `${groupId}:admin:${uid}`, description: `Admin share (${s.adminBp / 100}%) for ${s.bookingId}`, metadata: { role: "ADMIN", gosala: gosala.name } });
     }
-    for (const [uid, amt] of splitEqually(currentShares.managerPaise, managers)) {
+    for (const [uid, amt] of splitEqually(s.managerPaise, managers)) {
       if (amt <= 0n) continue;
       const w = await getUserWallet(tx, uid);
-      entries.push({ ...base, walletId: w.id, type: "CREDIT", amountPaise: amt, purpose: "SETTLEMENT_RELEASE", idempotencyKey: `${groupId}:manager:${uid}`, description: `Manager share (${currentShares.managerBp / 100}%) for ${s.bookingId}`, metadata: { role: "MANAGER", gosala: gosala.name } });
+      entries.push({ ...base, walletId: w.id, type: "CREDIT", amountPaise: amt, purpose: "SETTLEMENT_RELEASE", idempotencyKey: `${groupId}:manager:${uid}`, description: `Manager share (${s.managerBp / 100}%) for ${s.bookingId}`, metadata: { role: "MANAGER", gosala: gosala.name } });
     }
     await postGroup(tx, entries, { balanced: true });
     await tx.bookingSettlement.update({
@@ -5596,13 +5070,7 @@ async function approveSettlement(settlementId, actor, note) {
         decidedById: actor.userId,
         decidedByName: actor.name,
         decidedAt: /* @__PURE__ */ new Date(),
-        decisionNote: note ?? null,
-        managerBp: currentShares.managerBp,
-        adminBp: currentShares.adminBp,
-        platformBp: currentShares.platformBp,
-        managerPaise: currentShares.managerPaise,
-        adminPaise: currentShares.adminPaise,
-        platformPaise: currentShares.platformPaise
+        decisionNote: note ?? null
       }
     });
     return { id: s.id, replay: false, releaseGroupId: groupId };
@@ -5646,11 +5114,12 @@ async function refundSettlement(settlementId, actor, note) {
     return { id: s.id, replay: false };
   });
 }
-async function validateManagerBp(managerBp) {
-  if (!Number.isInteger(managerBp) || managerBp < 0) {
-    throw new LedgerError("Manager percentage must be a whole number of basis points (30% = 3000)", "INVALID");
+async function validateManagerBp(managerBp, gosala = null, db = prisma) {
+  if (!Number.isInteger(managerBp) || managerBp < 0 || managerBp > BP_TOTAL) {
+    throw new LedgerError("Manager percentage must be between 0% and 100%", "INVALID");
   }
-  const { platformBp } = await getWalletConfig();
+  const cfg = await getWalletConfig(db);
+  const platformBp = getPlatformBpFor(gosala, cfg.platformBp);
   if (platformBp + managerBp > BP_TOTAL) {
     throw new LedgerError(
       `Manager can be at most ${(BP_TOTAL - platformBp) / 100}% because the platform commission is ${platformBp / 100}%`,
@@ -5659,9 +5128,9 @@ async function validateManagerBp(managerBp) {
   }
 }
 async function requestSplitChange(args) {
-  await validateManagerBp(args.managerBp);
   const gosala = await prisma.gosala.findUnique({ where: { id: args.gosalaId } });
   if (!gosala) throw new LedgerError("Gaushala not found", "INVALID");
+  await validateManagerBp(args.managerBp, gosala);
   const pending2 = await prisma.splitPolicyRequest.findFirst({ where: { policyKey: gosala.id, status: "PENDING" } });
   if (pending2) throw new LedgerError("A change for this gaushala is already waiting for Super Admin approval", "CONFLICT");
   const current = await getManagerBpFor(gosala.id);
@@ -5683,8 +5152,12 @@ async function decideSplitChange(requestId, actor, approve, note) {
   const req = await prisma.splitPolicyRequest.findUnique({ where: { id: requestId } });
   if (!req) throw new LedgerError("Request not found", "INVALID");
   if (req.status !== "PENDING") throw new LedgerError("This request was already decided", "CONFLICT");
-  if (approve) await validateManagerBp(req.proposedManagerBp);
   return prisma.$transaction(async (tx) => {
+    if (approve) {
+      const gosala = await tx.gosala.findUnique({ where: { id: req.policyKey } });
+      if (!gosala) throw new LedgerError("Gaushala not found", "INVALID");
+      await validateManagerBp(req.proposedManagerBp, gosala, tx);
+    }
     const claimed = await tx.splitPolicyRequest.updateMany({
       where: { id: requestId, status: "PENDING" },
       data: { status: approve ? "APPROVED" : "REJECTED", decidedById: actor.userId, decidedByName: actor.name, decisionNote: note ?? null, decidedAt: /* @__PURE__ */ new Date() }
@@ -5696,80 +5169,35 @@ async function decideSplitChange(requestId, actor, approve, note) {
         update: { managerBp: req.proposedManagerBp, approvedById: actor.userId },
         create: { policyKey: req.policyKey, gosalaId: req.gosalaId, managerBp: req.proposedManagerBp, approvedById: actor.userId }
       });
-      if (req.gosalaId) {
-        const pendingSettlements = await tx.bookingSettlement.findMany({
-          where: {
-            gosalaId: req.gosalaId,
-            status: { in: ["READY_FOR_APPROVAL", "HELD"] }
-          }
-        });
-        const cfg = await getWalletConfig(tx);
-        for (const s of pendingSettlements) {
-          const platformBp = s.platformBp || cfg.platformBp;
-          const effectiveManagerBp = Math.min(req.proposedManagerBp, Math.max(0, BP_TOTAL - platformBp));
-          const shares = computeShares(s.grossPaise, s.taxPaise, platformBp, effectiveManagerBp);
-          await tx.bookingSettlement.update({
-            where: { id: s.id },
-            data: {
-              managerBp: shares.managerBp,
-              adminBp: shares.adminBp,
-              platformBp: shares.platformBp,
-              managerPaise: shares.managerPaise,
-              adminPaise: shares.adminPaise,
-              platformPaise: shares.platformPaise
-            }
-          });
-        }
-      }
     }
     return { id: requestId, approved: approve };
   });
 }
 async function setSplitPolicyDirect(args) {
-  await validateManagerBp(args.managerBp);
   const isDefault = args.policyKey === "DEFAULT";
-  if (!isDefault) {
-    const g = await prisma.gosala.findUnique({ where: { id: args.policyKey } });
-    if (!g) throw new LedgerError("Gaushala not found", "INVALID");
-  }
-  const policy = await prisma.splitPolicy.upsert({
+  const gosala = isDefault ? null : await prisma.gosala.findUnique({ where: { id: args.policyKey } });
+  if (!isDefault && !gosala) throw new LedgerError("Gaushala not found", "INVALID");
+  await validateManagerBp(args.managerBp, gosala);
+  return prisma.splitPolicy.upsert({
     where: { policyKey: args.policyKey },
     update: { managerBp: args.managerBp, approvedById: args.actor.userId },
     create: { policyKey: args.policyKey, gosalaId: isDefault ? null : args.policyKey, managerBp: args.managerBp, approvedById: args.actor.userId }
   });
-  if (!isDefault) {
-    const pendingSettlements = await prisma.bookingSettlement.findMany({
-      where: {
-        gosalaId: args.policyKey,
-        status: { in: ["READY_FOR_APPROVAL", "HELD"] }
-      }
-    });
-    const cfg = await getWalletConfig();
-    for (const s of pendingSettlements) {
-      const platformBp = s.platformBp || cfg.platformBp;
-      const effectiveManagerBp = Math.min(args.managerBp, Math.max(0, BP_TOTAL - platformBp));
-      const shares = computeShares(s.grossPaise, s.taxPaise, platformBp, effectiveManagerBp);
-      await prisma.bookingSettlement.update({
-        where: { id: s.id },
-        data: {
-          managerBp: shares.managerBp,
-          adminBp: shares.adminBp,
-          platformBp: shares.platformBp,
-          managerPaise: shares.managerPaise,
-          adminPaise: shares.adminPaise,
-          platformPaise: shares.platformPaise
-        }
-      });
-    }
-  }
-  return policy;
 }
-async function setPlatformBp(platformBp, actor) {
+async function setPlatformBp(platformBp, actor, db = prisma) {
   if (!Number.isInteger(platformBp) || platformBp < 0 || platformBp > BP_TOTAL) {
     throw new LedgerError("Platform percentage must be between 0% and 100%", "INVALID");
   }
-  const policies = await prisma.splitPolicy.findMany();
-  const worst = Math.max(0, ...policies.map((p) => p.managerBp));
+  const policies = await db.splitPolicy.findMany();
+  const overrides = await db.gosala.findMany({
+    where: { id: { in: policies.map((p) => p.gosalaId ?? p.policyKey) }, OR: [
+      { commissionValue: { not: null } },
+      { commissionType: { in: ["fixed", "FIXED_PER_BOOKING"] } }
+    ] },
+    select: { id: true }
+  });
+  const overrideIds = new Set(overrides.map((g) => g.id));
+  const worst = Math.max(0, ...policies.filter((p) => !overrideIds.has(p.gosalaId ?? p.policyKey)).map((p) => p.managerBp));
   const defaultBp = policies.find((p) => p.policyKey === "DEFAULT")?.managerBp ?? DEFAULT_MANAGER_BP;
   const highest = Math.max(worst, defaultBp);
   if (platformBp + highest > BP_TOTAL) {
@@ -5778,7 +5206,7 @@ async function setPlatformBp(platformBp, actor) {
       "CONFLICT"
     );
   }
-  return prisma.walletConfig.upsert({
+  return db.walletConfig.upsert({
     where: { id: 1 },
     update: { platformBp, updatedById: actor.userId },
     create: { id: 1, platformBp, updatedById: actor.userId }
@@ -5799,15 +5227,15 @@ async function getReleaseCredits(settlementId) {
 }
 
 // server/services/withdrawalService.ts
-import crypto7 from "node:crypto";
+import crypto8 from "node:crypto";
 
 // server/services/payoutProvider.ts
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 var SandboxProvider = class {
   mode = "SANDBOX";
   async send(req) {
     const id = `sbx_${req.requestId.replace(/-/g, "").slice(0, 14)}`;
-    return { state: "PAID", providerPayoutId: id, utr: `SANDBOX-${crypto6.randomBytes(5).toString("hex").toUpperCase()}` };
+    return { state: "PAID", providerPayoutId: id, utr: `SANDBOX-${crypto7.randomBytes(5).toString("hex").toUpperCase()}` };
   }
   async status(providerPayoutId) {
     return { state: "PAID", providerPayoutId, utr: `SANDBOX-${providerPayoutId.slice(-8).toUpperCase()}` };
@@ -5964,7 +5392,7 @@ function dataKey() {
   if (!key && process.env.NODE_ENV === "production") {
     throw new LedgerError("Payout accounts are disabled until GOMAA_DATA_KEY is configured on the server", "CONFLICT");
   }
-  return crypto7.createHash("sha256").update(key || JWT_SECRET).digest();
+  return crypto8.createHash("sha256").update(key || JWT_SECRET).digest();
 }
 function assertPayoutsEnabled() {
   const provider = getPayoutProvider();
@@ -5973,14 +5401,14 @@ function assertPayoutsEnabled() {
   }
 }
 function encrypt(plain) {
-  const iv = crypto7.randomBytes(12);
-  const c = crypto7.createCipheriv("aes-256-gcm", dataKey(), iv);
+  const iv = crypto8.randomBytes(12);
+  const c = crypto8.createCipheriv("aes-256-gcm", dataKey(), iv);
   const enc = Buffer.concat([c.update(plain, "utf8"), c.final()]);
   return [iv, c.getAuthTag(), enc].map((b) => b.toString("base64")).join(".");
 }
 function decrypt(blob) {
   const [iv, tag, enc] = blob.split(".").map((p) => Buffer.from(p, "base64"));
-  const d = crypto7.createDecipheriv("aes-256-gcm", dataKey(), iv);
+  const d = crypto8.createDecipheriv("aes-256-gcm", dataKey(), iv);
   d.setAuthTag(tag);
   return Buffer.concat([d.update(enc), d.final()]).toString("utf8");
 }
@@ -6044,7 +5472,7 @@ async function requestWithdrawalOtp(userId, amountPaise, payoutAccountId) {
   if (!user) throw new LedgerError("Account not found", "INVALID");
   const recent = await prisma.withdrawalOtp.count({ where: { userId, createdAt: { gt: new Date(Date.now() - 15 * 60 * 1e3) } } });
   if (recent >= 5) throw new LedgerError("Too many codes requested. Wait 15 minutes and try again.", "CONFLICT");
-  const otp = crypto7.randomInt(1e5, 1e6).toString();
+  const otp = crypto8.randomInt(1e5, 1e6).toString();
   await prisma.withdrawalOtp.updateMany({ where: { userId, used: false }, data: { used: true } });
   await prisma.withdrawalOtp.create({
     data: { userId, otpHash: hashOtp(otp), amountPaise, payoutAccountId, expiresAt: new Date(Date.now() + 10 * 60 * 1e3) }
@@ -6339,9 +5767,7 @@ async function gosalasFor(user) {
     return allGosalas.filter((g) => {
       const gEmail = (g.adminEmail || "").toLowerCase().trim();
       const gAdminId = g.adminId;
-      if (gAdminId && user.userId && gAdminId !== user.userId) return false;
-      if (gEmail && adminEmail && gEmail !== adminEmail) return false;
-      return Boolean(user.userId && gAdminId === user.userId || adminEmail && gEmail === adminEmail);
+      return gAdminId ? gAdminId === user.userId : Boolean(adminEmail && gEmail === adminEmail);
     });
   }
   if (r === "manager") {
@@ -6349,12 +5775,12 @@ async function gosalasFor(user) {
       where: { userId: user.userId, status: "Active" },
       include: { gosala: true }
     });
-    const matched = assignments.map((a) => a.gosala).filter(Boolean);
+    const matched = assignments.map((assignment) => assignment.gosala).filter((gosala) => gosala.isActive);
     if (matched.length > 0) return matched;
     const allGosalas = await prisma.gosala.findMany({ where: { isActive: true }, orderBy: { name: "asc" } });
     return allGosalas.filter((g) => {
       const meta = g.metadata && typeof g.metadata === "object" ? g.metadata : {};
-      return meta.managerId === user.userId || user.name && meta.managerName && meta.managerName.toLowerCase() === user.name.toLowerCase() || g.adminId === user.userId;
+      return !meta.isActingManager && (meta.managerId === user.userId || Boolean(user.uniqueId && meta.managerId === user.uniqueId));
     });
   }
   return [];
@@ -6474,7 +5900,7 @@ async function handleWalletRoutes(args) {
   if ((method === "GET" || method === "POST") && pathname === "/api/jobs/settlement-maturity") {
     const secret = process.env.CRON_SECRET;
     const given = String(headers?.authorization || headers?.Authorization || "");
-    if (!secret || given.length !== `Bearer ${secret}`.length || !crypto8.timingSafeEqual(Buffer.from(given), Buffer.from(`Bearer ${secret}`))) {
+    if (!secret || given.length !== `Bearer ${secret}`.length || !crypto9.timingSafeEqual(Buffer.from(given), Buffer.from(`Bearer ${secret}`))) {
       return fail(401, "Unauthorized");
     }
     const moved = await runMaturity();
@@ -6596,7 +6022,17 @@ async function handleWalletRoutes(args) {
       const rows = gosalas.map((g) => {
         const own = byKey.get(g.id);
         const managerBp = own ?? def ?? DEFAULT_MANAGER_BP;
-        return { gosalaId: g.id, gosalaName: g.name, managerPct: managerBp / 100, adminPct: (BP_TOTAL - cfg.platformBp - managerBp) / 100, isDefault: own === void 0 };
+        const fixed = isFixedCommission(g.commissionType);
+        const platformBp = getPlatformBpFor(g, cfg.platformBp);
+        return {
+          gosalaId: g.id,
+          gosalaName: g.name,
+          managerPct: managerBp / 100,
+          adminPct: fixed ? null : Math.max(0, BP_TOTAL - platformBp - managerBp) / 100,
+          platformPct: fixed ? null : platformBp / 100,
+          platformFixedRupees: fixed ? g.commissionValue ?? 400 : null,
+          isDefault: own === void 0
+        };
       });
       return ok({
         platformPct: cfg.platformBp / 100,
@@ -6677,58 +6113,13 @@ async function handleWalletRoutes(args) {
         select: { id: true, status: true, customerName: true, bookingDate: true }
       });
       const byId = new Map(bookings.map((b) => [b.id, b]));
-      const policies = await prisma.splitPolicy.findMany();
-      const defaultPolicy = policies.find((p) => p.policyKey === "DEFAULT");
-      const defaultManagerBp = defaultPolicy?.managerBp ?? DEFAULT_MANAGER_BP;
-      const policyByGosala = /* @__PURE__ */ new Map();
-      for (const p of policies) {
-        if (p.gosalaId) policyByGosala.set(p.gosalaId, p.managerBp);
-        if (p.policyKey && p.policyKey !== "DEFAULT") policyByGosala.set(p.policyKey, p.managerBp);
-      }
-      const gosalaRecords = await prisma.gosala.findMany({
-        where: { id: { in: rows.map((r) => r.gosalaId).filter(Boolean) } },
-        select: { id: true, commissionValue: true, metadata: true }
-      });
-      const gosalaCommissionMap = /* @__PURE__ */ new Map();
-      for (const g of gosalaRecords) {
-        if (g.commissionValue !== null && g.commissionValue !== void 0) {
-          gosalaCommissionMap.set(g.id, Math.round(Number(g.commissionValue) * 100));
-        } else if (g.metadata && typeof g.metadata === "object" && g.metadata.customCommissionPct !== void 0) {
-          gosalaCommissionMap.set(g.id, Math.round(Number(g.metadata.customCommissionPct) * 100));
-        }
-      }
-      const cfg = await getWalletConfig();
-      const settlements = rows.map((s) => {
-        let adminRupees = rupees(s.adminPaise);
-        let managerRupees = rupees(s.managerPaise);
-        let adminPct = s.adminBp / 100;
-        let managerPct = s.managerBp / 100;
-        let platformRupees = rupees(s.platformPaise);
-        let platformPct = s.platformBp / 100;
-        if (s.status === "READY_FOR_APPROVAL" || s.status === "HELD") {
-          const activeManagerBp = policyByGosala.get(s.gosalaId) ?? defaultManagerBp;
-          const platformBp = gosalaCommissionMap.get(s.gosalaId) || s.platformBp || cfg.platformBp;
-          const effectiveManagerBp = Math.min(activeManagerBp, Math.max(0, BP_TOTAL - platformBp));
-          const liveShares = computeShares(s.grossPaise, s.taxPaise, platformBp, effectiveManagerBp);
-          adminRupees = rupees(liveShares.adminPaise);
-          managerRupees = rupees(liveShares.managerPaise);
-          platformRupees = rupees(liveShares.platformPaise);
-          adminPct = liveShares.adminBp / 100;
-          managerPct = liveShares.managerBp / 100;
-          platformPct = liveShares.platformBp / 100;
-        }
-        return serializeSettlement(s, {
-          adminRupees,
-          managerRupees,
-          platformRupees,
-          adminPct,
-          managerPct,
-          platformPct,
+      const settlements = rows.map(
+        (s) => serializeSettlement(s, {
           bookingStatus: byId.get(s.bookingId)?.status ?? null,
           customerName: byId.get(s.bookingId)?.customerName ?? null,
           bookingDate: byId.get(s.bookingId)?.bookingDate ?? null
-        });
-      });
+        })
+      );
       return ok({ settlements });
     } catch (err) {
       return mapLedgerError(err);
@@ -6763,7 +6154,7 @@ async function handleWalletRoutes(args) {
       void notifyRole("channel:manager", "GOSALA_MANAGER", "Earnings released", `${released.length} settlement(s) were approved and credited to wallets.`);
     }
     if (failed.length && !released.length) {
-      return fail(409, failed[0]?.error || "Could not approve the selected settlement(s)");
+      return { status: 409, body: { ok: false, error: failed[0]?.error, released, failed } };
     }
     return ok({ released, failed });
   }
@@ -6880,72 +6271,82 @@ async function reconcile() {
   };
 }
 
-// server/router.ts
-var driverLiveLocations = /* @__PURE__ */ new Map();
-var serverAnimals = /* @__PURE__ */ new Map();
-async function resolveRoleProfilesFromDB() {
-  try {
-    const users = await prisma.user.findMany({
-      where: { isActive: true },
-      orderBy: { createdAt: "asc" }
-    });
-    const roleUsers = {
-      customer: users.find((u) => u.role === "CUSTOMER"),
-      manager: users.find((u) => u.role === "GOSALA_MANAGER"),
-      driver: users.find((u) => u.role === "DRIVER"),
-      admin: users.find((u) => u.role === "OPERATIONS_ADMIN"),
-      super_admin: users.find((u) => u.role === "SUPER_ADMIN")
-    };
-    const profiles = {};
-    for (const [roleKey, user] of Object.entries(roleUsers)) {
-      const meta = user?.metadata || {};
-      profiles[roleKey] = {
-        id: user?.id || `USER-${roleKey.toUpperCase()}`,
-        uniqueId: user?.uniqueId || void 0,
-        role: roleKey,
-        name: user?.name || (roleKey === "super_admin" ? "Super Admin" : roleKey === "admin" ? "Operations Admin" : roleKey === "manager" ? "Gaushala Manager" : roleKey === "driver" ? "Transit Pilot" : "Devotee"),
-        phone: user?.phone || "+91 98000 00000",
-        email: user?.email || (roleKey === "super_admin" ? "superadmin@gomaa.in" : `${roleKey}@gomaa.in`),
-        avatar: user?.avatar || void 0,
-        customerData: meta.customerData || (roleKey === "customer" ? {
-          address: "Devotee Residence",
-          aadhaarNumber: "XXXX-XXXX-0000",
-          memberSince: "Oct 2026",
-          totalBookings: 0,
-          preferredCeremony: "Kamadhenu Puja & Gau Seva"
-        } : void 0),
-        managerData: meta.managerData || (roleKey === "manager" ? {
-          managerId: user?.uniqueId || "MGR-0101",
-          gosala: "Gaushala_01",
-          region: "Operational Hub",
-          dailySevaCeiling: 2,
-          restingBufferMin: 90
-        } : void 0),
-        driverData: meta.driverData || (roleKey === "driver" ? {
-          driverId: user?.uniqueId || "DRV-102",
-          vehicleNumber: "TS-09-GA-1008",
-          vehicleType: "Tata 407 (Hydraulic Cattle Bed)",
-          licenseNumber: "DL-PENDING",
-          gosalaBase: "Unassigned",
-          status: "Available"
-        } : void 0),
-        adminData: meta.adminData || (roleKey === "admin" || roleKey === "super_admin" ? {
-          adminId: user?.uniqueId || (roleKey === "super_admin" ? "SA-0001" : "OPS-0101"),
-          designation: roleKey === "super_admin" ? "Platform Sovereign & Master Authority" : "Regional Operations Officer",
-          department: roleKey === "super_admin" ? "GOMAA Central Platform Governance" : "Regional Gaushala Operations Hub",
-          authorityLevel: roleKey === "super_admin" ? "SUPER_ADMIN" : "OPERATIONS_ADMIN",
-          ...roleKey === "super_admin" ? { treasuryClearanceLevel: "Master Sovereign Authority" } : {}
-        } : void 0),
-        bankDetails: meta.bankDetails || void 0,
-        settlementSchedule: meta.settlementSchedule || void 0
-      };
-    }
-    return profiles;
-  } catch (err) {
-    console.warn("[resolveRoleProfilesFromDB] DB lookup fallback:", err);
-    return {};
+// server/routingService.ts
+var routeCache = /* @__PURE__ */ new Map();
+var CACHE_TTL_MS = 2 * 60 * 60 * 1e3;
+async function getOrFetchRoadRoute(origin, destination, options = {}) {
+  const cacheKey = `${origin[0].toFixed(4)},${origin[1].toFixed(4)}->${destination[0].toFixed(4)},${destination[1].toFixed(4)}`;
+  const existing = routeCache.get(cacheKey);
+  if (existing && Date.now() - existing.cachedAt < CACHE_TTL_MS && (options.allowFallback !== false || !existing.isFallback)) {
+    return existing;
   }
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4e3);
+    const url = `https://router.project-osrm.org/route/v1/driving/${origin[1]},${origin[0]};${destination[1]},${destination[0]}?overview=full&geometries=geojson`;
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(timeout);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.code === "Ok" && data.routes && data.routes.length > 0) {
+        const route = data.routes[0];
+        const coordinates = route.geometry.coordinates.map(
+          (c) => [c[1], c[0]]
+        );
+        const cached = {
+          coordinates,
+          distanceKm: Math.round(route.distance / 1e3 * 10) / 10,
+          durationMin: Math.max(1, Math.round(route.duration / 60)),
+          summary: route.legs?.[0]?.summary || "City Roadway",
+          cachedAt: Date.now(),
+          isFallback: false
+        };
+        routeCache.set(cacheKey, cached);
+        return cached;
+      }
+    }
+  } catch (err) {
+    console.warn(
+      "Server OSRM fetch failed, generating fallback arterial path:",
+      err
+    );
+  }
+  if (options.allowFallback === false) {
+    throw new Error("Road distance could not be verified");
+  }
+  const midLat = (origin[0] + destination[0]) / 2;
+  const midLng = (origin[1] + destination[1]) / 2;
+  const fallbackCoords = [origin, [midLat, midLng], destination];
+  const fallback = {
+    coordinates: fallbackCoords,
+    distanceKm: 6.5,
+    durationMin: 12,
+    summary: "Arterial Corridors",
+    cachedAt: Date.now(),
+    isFallback: true
+  };
+  routeCache.set(cacheKey, fallback);
+  return fallback;
 }
+
+// server/router.ts
+async function canManageCustodian(actor, managerId) {
+  if (actor?.role === "super_admin") return true;
+  if (actor?.role !== "admin") return false;
+  const [portfolio, assignments] = await Promise.all([
+    gosalasFor(actor),
+    prisma.gosalaManagerAssignment.findMany({ where: { userId: managerId }, select: { gosalaId: true } })
+  ]);
+  const ids = new Set(portfolio.map((g) => g.id));
+  return assignments.length > 0 && assignments.every((assignment) => ids.has(assignment.gosalaId));
+}
+async function canOperateBooking(actor, booking) {
+  if (actor?.role === "super_admin") return true;
+  if (actor?.role === "driver") return booking.driverId === actor.userId;
+  if (actor?.role !== "admin" && actor?.role !== "manager") return false;
+  return (await gosalasFor(actor)).some((g) => g.id === booking.gosalaId);
+}
+var driverLiveLocations = /* @__PURE__ */ new Map();
 function parseUrl(url) {
   const [rawPath, search] = (url || "").split("?");
   let pathname = rawPath || "/";
@@ -6969,6 +6370,42 @@ function toMinutes(t) {
   if (isAM && h === 12) h = 0;
   return h * 60 + m;
 }
+function validSlotTime(time, duration) {
+  if (typeof time !== "string" || !/^(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?$/i.test(time)) return false;
+  if (/[AP]M$/i.test(time) && (parseInt(time, 10) < 1 || parseInt(time, 10) > 12)) return false;
+  return Number.isInteger(duration) && duration > 0 && duration <= 480 && toMinutes(time) + duration <= 1440;
+}
+async function checkAnimalSlot(db, animalId, dates, startTime, duration, customerId) {
+  const animal = await db.animal.findUnique({ where: { id: animalId }, include: { gosala: true } });
+  if (!animal || !animal.gosala.isActive || !canScheduleAnimal(animal)) {
+    return { available: false, status: "Blocked", reason: "Animal is unavailable for booking" };
+  }
+  const start = toMinutes(startTime);
+  const end = start + duration;
+  const [blocks, holds, bookings, pricing] = await Promise.all([
+    db.animalScheduleBlock.findMany({ where: { animalId, date: { in: dates } } }),
+    db.temporarySlotHold.findMany({ where: { animalId, date: { in: dates }, status: "ACTIVE", expiresAt: { gt: /* @__PURE__ */ new Date() } } }),
+    db.booking.findMany({ where: { animalId, bookingDate: { in: dates }, status: { notIn: ["REJECTED", "CANCELLED"] } } }),
+    db.masterPricingConfig.findFirst({ select: { bufferMin: true } })
+  ]);
+  const overlaps = (from, until) => start < until && end > from;
+  const block = blocks.find((row) => overlaps(toMinutes(row.timeSlot), toMinutes(row.timeSlot) + 60));
+  if (block) return { available: false, status: "Blocked", reason: block.reason || "This slot is blocked for animal welfare" };
+  const hold = holds.find((row) => (!customerId || row.customerId !== customerId) && overlaps(toMinutes(row.startTime), toMinutes(row.startTime) + row.durationMin));
+  if (hold) return { available: false, status: "Held", reason: "This slot is already held by another devotee" };
+  const welfare = serializeAnimal(animal);
+  if (bookings.length >= welfare.maxDailyTrips) {
+    return { available: false, status: "Blocked", reason: "The animal has reached its daily welfare limit" };
+  }
+  const booking = bookings.find((row) => overlaps(toMinutes(row.startTime), toMinutes(row.endTime)));
+  if (booking) return { available: false, status: "Booked", reason: "This slot is already booked" };
+  const buffered = bookings.some((row) => overlaps(
+    toMinutes(row.startTime) - (pricing?.bufferMin ?? 30),
+    toMinutes(row.endTime) + welfare.cooldownMinutes
+  ));
+  if (buffered) return { available: false, status: "Buffer", reason: "The animal needs preparation or rest time between bookings" };
+  return { available: true, status: "Available" };
+}
 function toFrontendStatus(s) {
   switch (s) {
     case "PAYMENT_VERIFIED":
@@ -6986,7 +6423,12 @@ function toFrontendStatus(s) {
     case "COMPLETED":
       return "Completed";
     case "REJECTED":
+    case "DECLINED":
       return "Rejected";
+    case "CANCELLED":
+      return "Cancelled";
+    case "REFUNDED":
+      return "Refunded";
     default:
       return s;
   }
@@ -7009,6 +6451,8 @@ function toPrismaStatus(s) {
       return "COMPLETED";
     case "Rejected":
       return "REJECTED";
+    case "Cancelled":
+      return "CANCELLED";
     default:
       return s;
   }
@@ -7082,12 +6526,12 @@ function extractBookingCoords(b) {
   }
   return { lat: 17.4435, lng: 78.3772 };
 }
-function formatBooking(b) {
+function formatBooking(b, includeHandoverOtp = false) {
   const mgrApproval = b.auditTrails?.find(
-    (a) => a.action === "MANAGER_CONFIRMED" || a.actorRole === "GOSALA_MANAGER"
+    (a) => a.action === "MANAGER_CONFIRMED" || a.action === "MANAGER_REJECTED"
   );
   const admApproval = b.auditTrails?.find(
-    (a) => a.action === "ADMIN_CONFIRMED" || a.actorRole === "OPERATIONS_ADMIN"
+    (a) => a.action === "ADMIN_CONFIRMED" || a.action === "ADMIN_REJECTED"
   );
   return {
     id: b.id,
@@ -7136,7 +6580,7 @@ function formatBooking(b) {
     governingAdminName: b.governingAdminName || getGosalaMeta("", b.gosalaName || b.gosala)?.governingAdminName || "",
     governingAdminEmail: b.governingAdminEmail || getGosalaMeta("", b.gosalaName || b.gosala)?.governingAdminEmail || "",
     // Dynamic Customer Animal Received & Handover OTP Security
-    handoverOtp: b.handoverOtp || "4819",
+    handoverOtp: includeHandoverOtp ? b.handoverOtp ?? void 0 : void 0,
     handoverOtpVerified: Boolean(b.handoverOtpVerified),
     handoverOtpVerifiedAt: b.handoverOtpVerifiedAt ? new Date(b.handoverOtpVerifiedAt).toLocaleString("en-IN", {
       day: "numeric",
@@ -7170,7 +6614,7 @@ function formatBooking(b) {
         minute: "2-digit"
       }),
       remark: mgrApproval.remark,
-      isActingManager: mgrApproval.actorRole === "OPERATIONS_ADMIN" || mgrApproval.actorName?.includes("Acting Manager") || Boolean(mgrApproval.remark?.toLowerCase().includes("acting")),
+      isActingManager: mgrApproval.actorRole === "OPERATIONS_ADMIN" || mgrApproval.actorRole === "SUPER_ADMIN",
       actorRole: mgrApproval.actorRole
     } : void 0,
     adminApproval: admApproval ? {
@@ -7222,26 +6666,7 @@ function formatBooking(b) {
 }
 function formatManagerUser(user) {
   const formattedMgrId = user.uniqueId || (user.id.startsWith("MGR-") ? user.id : user.id.startsWith("USER-MGR-") ? `MGR-${user.id.replace("USER-MGR-", "")}` : user.id.startsWith("USER-") ? `MGR-${user.id.replace("USER-", "")}` : `MGR-${user.id.slice(0, 8)}`);
-  const rawAssignments = user.managerAssignments || [];
-  const assignments = rawAssignments.filter((a) => {
-    if (!a.gosala) return false;
-    const meta2 = getGosalaMeta(a.gosala.id, a.gosala.name);
-    if (meta2.isActingManager || meta2.actAsManagerMyself) return false;
-    const gMgrId = meta2.managerId || "";
-    const gMgrName = (meta2.managerName || "").toLowerCase();
-    const uCleanId = user.id.startsWith("MGR-") ? user.id.replace(/^MGR-/, "") : user.id;
-    const uName = (user.name || "").toLowerCase();
-    if (gMgrId || gMgrName && !gMgrName.includes("none")) {
-      const idMatch = Boolean(
-        gMgrId && (gMgrId === user.id || gMgrId === user.uniqueId || gMgrId === formattedMgrId || gMgrId === uCleanId || gMgrId === `MGR-${uCleanId.slice(0, 4)}` || gMgrId === `MGR-${uCleanId.slice(0, 8)}` || user.id.includes(gMgrId) || gMgrId.includes(uCleanId) || user.id.startsWith(gMgrId.replace(/^MGR-/, "")) || formattedMgrId.startsWith(gMgrId))
-      );
-      const nameMatch = Boolean(
-        gMgrName && uName && (gMgrName === uName || gMgrName.includes(uName) || uName.includes(gMgrName))
-      );
-      return idMatch || nameMatch;
-    }
-    return true;
-  });
+  const assignments = (user.managerAssignments || []).filter((row) => row.gosala?.isActive);
   const assignedGosalas = assignments.map((a) => a.gosala?.name).filter(Boolean);
   const assignedGosalaIds = assignments.map((a) => a.gosala?.id).filter(Boolean);
   const primaryGosala = assignedGosalas[0] || "Unassigned";
@@ -7261,7 +6686,6 @@ function formatManagerUser(user) {
     name: user.name,
     email: user.email,
     phone: user.phone,
-    password: meta.password,
     gosala: primaryGosala,
     gosalas: assignedGosalas,
     gosalaIds: assignedGosalaIds,
@@ -7326,6 +6750,10 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     });
     return isAllowed ? null : { status: 403, body: { ok: false, error: "Insufficient privileges" } };
   };
+  if (pathname.startsWith("/api/managers/") || pathname === "/api/managers") {
+    const denied = method === "GET" ? requireRole("super_admin", "admin", "manager") : requireRole("super_admin", "admin");
+    if (denied) return denied;
+  }
   const walletResponse = await handleWalletRoutes({ method, pathname, query, rawBody, headers, authUser });
   if (walletResponse) return walletResponse;
   if (method === "POST" && pathname === "/api/hold" || method === "POST" && pathname === "/api/hold/release" || method === "POST" && pathname === "/api/bookings") {
@@ -7362,6 +6790,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
   } else if (rawBody && typeof rawBody === "object") {
     body = rawBody;
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
   if (method === "POST" && pathname === "/api/auth/login") {
     try {
       const emailOrPhone = body.email || body.phone || body.username || body.emailOrPhone || "";
@@ -7475,7 +6904,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
   }
   if (method === "GET" && pathname === "/api/hubs") {
     try {
-      const hubs = getAllOperationalHubs();
+      const hubs = await getAllOperationalHubs();
       return { status: 200, body: { ok: true, hubs } };
     } catch (err) {
       return { status: 500, body: { ok: false, error: err.message } };
@@ -7485,7 +6914,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     const denied = requireRole("admin", "super_admin");
     if (denied) return denied;
     try {
-      const newHub = createOperationalHub(body);
+      const newHub = await createOperationalHub(body);
       return { status: 201, body: { ok: true, hub: newHub } };
     } catch (err) {
       return { status: 400, body: { ok: false, error: err.message || "Could not register operational hub" } };
@@ -7548,7 +6977,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     const adminId = statusAdminMatch[1];
     try {
       const result = await toggleOperationalAdminStatus(adminId, Boolean(body.isActive));
-      return { status: 200, body: { ok: true, ...result } };
+      return { status: 200, body: result };
     } catch (err) {
       return { status: 400, body: { ok: false, error: err.message || "Failed to update admin status" } };
     }
@@ -7567,7 +6996,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     const denied = requireRole("super_admin");
     if (denied) return denied;
     try {
-      const history = getMigrationHistory();
+      const history = await getMigrationHistory();
       return { status: 200, body: { ok: true, history } };
     } catch (err) {
       return { status: 500, body: { ok: false, error: err.message } };
@@ -7605,23 +7034,23 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       const allUsers = await getAllUsers();
       let scopedUsers = allUsers;
       if (authUser.role === "manager") {
-        const mgrGosalaNames = new Set((authUser.gosalaNames || []).map((n) => n.toLowerCase().trim()));
+        const mgrGosalaNames = new Set((await gosalasFor(authUser)).map((g) => g.name.toLowerCase().trim()));
         scopedUsers = allUsers.filter((u) => {
           if (u.id === authUser.userId) return true;
           const gBase = (u.driverData?.gosalaBase || u.customerData?.gosalaBase || "").toLowerCase().trim();
           const assignedNames = (u.assignedGosalaNames || []).map((n) => n.toLowerCase().trim());
           const matchesGosala = gBase && mgrGosalaNames.has(gBase) || assignedNames.some((n) => mgrGosalaNames.has(n));
-          return (u.role === "driver" || u.role === "customer" || u.dbRole === "DRIVER" || u.dbRole === "CUSTOMER") && (matchesGosala || mgrGosalaNames.size === 0);
+          return (u.role === "driver" || u.role === "customer") && matchesGosala;
         });
       } else if (authUser.role === "admin") {
-        const adminGosalaNames = new Set((authUser.gosalaNames || []).map((n) => n.toLowerCase().trim()));
+        const adminGosalaNames = new Set((await gosalasFor(authUser)).map((g) => g.name.toLowerCase().trim()));
         scopedUsers = allUsers.filter((u) => {
           if (u.id === authUser.userId) return true;
           if (u.role === "super_admin" || u.dbRole === "SUPER_ADMIN") return false;
           const gBase = (u.driverData?.gosalaBase || u.customerData?.gosalaBase || "").toLowerCase().trim();
           const assignedNames = (u.assignedGosalaNames || []).map((n) => n.toLowerCase().trim());
           const matchesGosala = gBase && adminGosalaNames.has(gBase) || assignedNames.some((n) => adminGosalaNames.has(n));
-          return matchesGosala || adminGosalaNames.size === 0;
+          return matchesGosala;
         });
       }
       return { status: 200, body: { ok: true, users: scopedUsers } };
@@ -7633,26 +7062,43 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     if (!authUser || authUser.role !== "super_admin" && authUser.role !== "admin" && authUser.role !== "manager") {
       return { status: 403, body: { ok: false, error: "Insufficient privileges to create user" } };
     }
-    const targetRole = (body.role || "customer").toLowerCase();
+    const targetRole = String(body.role || "customer").toLowerCase();
+    body.role = targetRole;
     if (authUser.role === "manager") {
       if (targetRole !== "driver" && targetRole !== "customer") {
         return { status: 403, body: { ok: false, error: "Gaushala Managers can only register Transit Pilots (Drivers) and Devotees" } };
       }
-      const primaryGosala = authUser.gosalaNames?.[0] || "My Gaushala";
+      const allowed = await gosalasFor(authUser);
+      const requested = (targetRole === "driver" ? body.driverData : body.customerData)?.gosalaBase;
+      const target = requested ? allowed.find((g) => g.name === requested || g.id === requested) : allowed[0];
+      if (!target) return { status: 403, body: { ok: false, error: "Choose a Gaushala in your assignments" } };
       if (targetRole === "driver") {
         body.driverData = {
           ...body.driverData || {},
-          gosalaBase: body.driverData?.gosalaBase || primaryGosala
+          gosalaBase: target.name
         };
       } else if (targetRole === "customer") {
         body.customerData = {
           ...body.customerData || {},
-          gosalaBase: body.customerData?.gosalaBase || primaryGosala
+          gosalaBase: target.name
         };
       }
     } else if (authUser.role === "admin") {
-      if (targetRole === "super_admin" || body.dbRole === "SUPER_ADMIN") {
-        return { status: 403, body: { ok: false, error: "Operations Admins cannot provision Super Admin accounts" } };
+      if (!["manager", "driver", "customer"].includes(targetRole)) {
+        return { status: 403, body: { ok: false, error: "Only Super Admin can provision administrator accounts" } };
+      }
+      const allowed = await gosalasFor(authUser);
+      if (targetRole === "manager") {
+        const requested = Array.isArray(body.assignedGosalaNames) && body.assignedGosalaNames.length ? body.assignedGosalaNames : [body.gosalaName || body.gosalaId];
+        if (requested.some((id) => !allowed.some((g) => g.id === id || g.name === id))) {
+          return { status: 403, body: { ok: false, error: "Choose Gaushalas in your operational portfolio" } };
+        }
+      } else {
+        const field = targetRole === "driver" ? "driverData" : "customerData";
+        const requested = body[field]?.gosalaBase;
+        const target = requested ? allowed.find((g) => g.name === requested || g.id === requested) : allowed[0];
+        if (!target) return { status: 403, body: { ok: false, error: "Choose a Gaushala in your operational portfolio" } };
+        body[field] = { ...body[field], gosalaBase: target.name };
       }
     }
     try {
@@ -7737,165 +7183,40 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     return { status: 200, body: diagnostics };
   }
   if (method === "GET" && pathname === "/api/availability") {
+    const key = (query.get("animal") || "").trim();
+    const date = (query.get("date") || "").trim();
+    const time = (query.get("time") || "").trim();
+    const duration = Number(query.get("duration") || 60);
+    if (!key || !date || !validSlotTime(time, duration)) {
+      return { status: 400, body: { error: "Animal, date, and a valid time are required" } };
+    }
     try {
-      const animalParam = (query.get("animal") || "").trim();
-      const rawDate = query.get("date") || "";
-      const date = rawDate.replace(/\+/g, " ").trim();
-      const time = (query.get("time") || "").replace(/\+/g, " ").trim();
-      const duration = Number(query.get("duration")) || 60;
-      const dateCandidates = expandDateCandidates(rawDate || date);
-      const animalRecord = await prisma.animal.findFirst({
-        where: {
-          OR: [
-            { id: animalParam },
-            { name: { equals: animalParam, mode: "insensitive" } },
-            ...animalParam ? [{ name: { contains: animalParam, mode: "insensitive" } }] : []
-          ]
-        }
-      });
-      const animalId = animalRecord?.id;
-      const animalName = animalRecord?.name || animalParam;
-      const manualBlock = await prisma.animalScheduleBlock.findFirst({
-        where: {
-          OR: [
-            ...animalId ? [{ animalId }] : [],
-            { animalName: { in: [animalName, animalParam] } }
-          ],
-          date: { in: dateCandidates },
-          timeSlot: time
-        }
-      });
-      if (manualBlock) {
-        return {
-          status: 200,
-          body: {
-            available: false,
-            status: "Blocked",
-            reason: manualBlock.reason || "Slot blocked for resting / medical inspection"
-          }
-        };
-      }
-      const slotStart = toMinutes(time);
-      const slotEnd = slotStart + duration;
-      const activeHolds = await prisma.temporarySlotHold.findMany({
-        where: {
-          OR: [
-            ...animalId ? [{ animalId }] : [],
-            { animal: { name: { equals: animalName, mode: "insensitive" } } }
-          ],
-          date: { in: dateCandidates },
-          status: "ACTIVE",
-          expiresAt: { gt: /* @__PURE__ */ new Date() }
-        }
-      });
-      for (const hold of activeHolds) {
-        const holdStart = toMinutes(hold.startTime);
-        const holdEnd = holdStart + (hold.durationMin || 60);
-        if (slotStart < holdEnd && slotEnd > holdStart) {
-          return {
-            status: 200,
-            body: {
-              available: false,
-              status: "Held",
-              reason: `Slot temporarily held by customer checkout (${Math.ceil(
-                (hold.expiresAt.getTime() - Date.now()) / 1e3
-              )}s remaining)`
-            }
-          };
-        }
-      }
-      const bookings = await prisma.booking.findMany({
-        where: {
-          OR: [
-            ...animalId ? [{ animalId }] : [],
-            { animalName: { equals: animalName, mode: "insensitive" } },
-            { animalName: { equals: animalParam, mode: "insensitive" } },
-            ...animalParam ? [{ animalName: { contains: animalParam, mode: "insensitive" } }] : []
-          ],
-          bookingDate: { in: dateCandidates },
-          status: { notIn: ["REJECTED", "CANCELLED"] }
-        }
-      });
-      const pricing = await prisma.masterPricingConfig.findFirst().catch(() => null);
-      const buffer = pricing?.bufferMin || 30;
-      for (const b of bookings) {
-        const bStart = toMinutes(b.startTime);
-        const bEnd = toMinutes(b.endTime);
-        if (slotStart < bEnd && slotEnd > bStart) {
-          return {
-            status: 200,
-            body: {
-              available: false,
-              status: "Booked",
-              bookingId: b.id,
-              customer: b.customerName,
-              reason: `Reserved for ${b.customerName} (${b.startTime} - ${b.endTime})`
-            }
-          };
-        }
-        const bufferStart = Math.max(0, bStart - buffer);
-        const bufferEnd = bEnd + buffer;
-        if (slotStart < bufferEnd && slotEnd > bufferStart) {
-          return {
-            status: 200,
-            body: {
-              available: false,
-              status: "Buffer",
-              bookingId: b.id,
-              reason: `Required operational buffer (${buffer}m) for animal resting & travel`
-            }
-          };
-        }
-      }
-      return { status: 200, body: { available: true, status: "Available" } };
+      const gosala = query.get("gosala");
+      const { animal, ambiguous } = await findAnimal(key, gosala ? { gosala: { OR: [{ id: gosala }, { name: { equals: gosala, mode: "insensitive" } }] } } : {});
+      if (!animal) return { status: ambiguous ? 409 : 404, body: { error: ambiguous ? "Choose an animal by ID or Gaushala" : "Animal not found" } };
+      return { status: 200, body: await checkAnimalSlot(prisma, animal.id, expandDateCandidates(date), time, duration, authUser?.userId) };
     } catch (err) {
-      console.warn("[api/availability] Handled error:", err?.message);
-      return { status: 200, body: { available: true, status: "Available" } };
+      console.error("[availability]", err);
+      return { status: 503, body: { error: "Availability could not be verified" } };
     }
   }
   if (method === "POST" && pathname === "/api/hold") {
-    let animal = await prisma.animal.findFirst({
-      where: {
-        ...body.gosala ? { gosala: { name: body.gosala } } : {},
-        OR: [
-          { id: body.animal },
-          { name: { equals: body.animal, mode: "insensitive" } },
-          ...body.animal ? [{ name: { contains: body.animal, mode: "insensitive" } }] : []
-        ]
-      }
-    });
-    if (!animal) {
-      const firstGosala = await prisma.gosala.findFirst({ where: { isActive: true } });
-      if (firstGosala) {
-        animal = await prisma.animal.create({
-          data: {
-            name: body.animal || "Sacred Cow",
-            gosalaId: firstGosala.id,
-            type: "COW",
-            price: 3500,
-            healthStatus: "HEALTHY",
-            isActive: true
-          }
-        });
-      }
+    if (typeof body.animal !== "string" || !body.animal.trim()) {
+      return { status: 400, body: { success: false, error: "An animal is required" } };
     }
-    if (!animal) return { status: 404, body: { success: false, error: "Animal not found" } };
-    if (authUser?.userId) {
-      try {
-        const u = await prisma.user.findUnique({ where: { id: authUser.userId } });
-        if (!u) {
-          await prisma.user.create({
-            data: {
-              id: authUser.userId,
-              email: authUser.email || `${authUser.userId}@gomaa.in`,
-              name: authUser.name || body.customerName || "Customer",
-              phone: authUser.phone || "+91 98000 00000",
-              role: "CUSTOMER"
-            }
-          });
-        }
-      } catch {
-      }
+    const duration = Number(body.durationMin ?? 60);
+    if (typeof body.date !== "string" || !body.date.trim() || !validSlotTime(body.start, duration)) {
+      return { status: 400, body: { success: false, error: "Choose a date and a valid start time" } };
+    }
+    const gosala = body.gosala;
+    const { animal, ambiguous } = await findAnimal(body.animal, { isActive: true, ...typeof gosala === "string" && gosala ? { gosala: { OR: [{ id: gosala }, { name: { equals: gosala, mode: "insensitive" } }] } } : {} });
+    if (!animal) return { status: ambiguous ? 409 : 404, body: { success: false, error: ambiguous ? "Choose an animal by ID or Gaushala" : "Animal not found" } };
+    const customer = authUser && await prisma.user.findUnique({
+      where: { id: authUser.userId },
+      select: { role: true, isActive: true }
+    });
+    if (!customer?.isActive || customer.role !== "CUSTOMER") {
+      return { status: 403, body: { success: false, error: "An active customer account is required to hold a booking" } };
     }
     const dateCandidates = expandDateCandidates(body.date);
     const ttlSeconds = Math.min(600, Math.max(60, Number(body.ttlSeconds) || 300));
@@ -7903,44 +7224,16 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     let hold;
     try {
       hold = await prisma.$transaction(async (tx) => {
-        try {
-          await tx.$queryRaw`SELECT id FROM animals WHERE id = ${animal.id} FOR UPDATE`;
-        } catch {
-        }
-        const holdStart = toMinutes(body.start);
-        const holdEnd = holdStart + (Number(body.durationMin) || 60);
-        const activeHolds = await tx.temporarySlotHold.findMany({
-          where: {
-            animalId: animal.id,
-            date: { in: dateCandidates },
-            status: "ACTIVE",
-            expiresAt: { gt: /* @__PURE__ */ new Date() }
-          }
-        });
-        const isSlotHeld = activeHolds.some((h) => {
-          if (authUser?.userId && h.customerId === authUser.userId) return false;
-          const s = toMinutes(h.startTime);
-          const e = s + (h.durationMin || 60);
-          return holdStart < e && holdEnd > s;
-        });
-        if (isSlotHeld) throw new Error("This slot is already held by another devotee");
-        const bookings = await tx.booking.findMany({
-          where: {
-            animalId: animal.id,
-            bookingDate: { in: dateCandidates },
-            status: { notIn: ["REJECTED", "CANCELLED"] }
-          }
-        });
-        if (bookings.some((booking) => holdStart < toMinutes(booking.endTime) && holdEnd > toMinutes(booking.startTime))) {
-          throw new Error("This slot is already booked");
-        }
+        await tx.$queryRaw`SELECT id FROM animals WHERE id = ${animal.id} FOR UPDATE`;
+        const slot = await checkAnimalSlot(tx, animal.id, dateCandidates, body.start, duration, authUser?.userId);
+        if (!slot.available) throw new LedgerError(slot.reason, "CONFLICT");
         return tx.temporarySlotHold.create({
           data: {
-            id: "HOLD-" + crypto9.randomUUID().replace(/-/g, "").slice(0, 20).toUpperCase(),
+            id: "HOLD-" + crypto10.randomUUID().replace(/-/g, "").slice(0, 20).toUpperCase(),
             animalId: animal.id,
             date: body.date,
             startTime: body.start,
-            durationMin: Number(body.durationMin) || 60,
+            durationMin: duration,
             customerName: authUser?.name || body.customerName || "Customer",
             customerId: authUser?.userId,
             status: "ACTIVE",
@@ -7952,7 +7245,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       console.warn("[api/hold] failed:", err?.code || "", err?.message);
       const message = err?.message || "Unable to create hold";
       return {
-        status: message.includes("already") ? 409 : 500,
+        status: err instanceof LedgerError ? 409 : 503,
         body: { success: false, reason: message, error: message }
       };
     }
@@ -7969,81 +7262,131 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     return { status: 200, body: { released: true } };
   }
   if (method === "POST" && pathname === "/api/pricing/calculate") {
-    let cfg = null;
+    const gosalaId = String(body.gosalaId || "");
+    const gosalaName = String(body.gosala || "");
+    const animalName = String(body.animal || "");
+    if (!gosalaId && !gosalaName || !animalName) {
+      return { status: 400, body: { error: "Gaushala and animal are required for a quote" } };
+    }
+    const gosala = await prisma.gosala.findFirst({
+      where: { OR: [...gosalaId ? [{ id: gosalaId }] : [], ...gosalaName ? [{ name: { equals: gosalaName, mode: "insensitive" } }] : []] }
+    });
+    if (!gosala || !gosala.isActive) return { status: 404, body: { error: "Gaushala is not available for booking" } };
+    if (gosalaId && gosala.id !== gosalaId || gosalaName && gosala.name.toLowerCase() !== gosalaName.trim().toLowerCase()) {
+      return { status: 400, body: { error: "Gaushala id and name do not match" } };
+    }
+    const animal = await prisma.animal.findFirst({
+      where: {
+        gosalaId: gosala.id,
+        isActive: true,
+        OR: [{ id: animalName }, { name: { equals: animalName, mode: "insensitive" } }]
+      }
+    });
+    if (!animal) return { status: 404, body: { error: "Animal is not available at this Gaushala" } };
+    let cfg;
     try {
-      const dbCfg = await prisma.masterPricingConfig.findFirst();
-      if (dbCfg) cfg = dbCfg;
+      cfg = await prisma.masterPricingConfig.findFirst();
     } catch (err) {
       console.warn("Pricing config fetch error:", err?.message);
+      return { status: 503, body: { error: "Pricing is temporarily unavailable" } };
     }
     if (!cfg) {
-      cfg = {
-        standardMin: 60,
-        extraUnitMin: 30,
-        extraUnitRate: 500,
-        freeKm: 5,
-        perKm: 50,
-        taxPct: 12,
-        commissionPct: 20
-      };
+      return { status: 503, body: { error: "Pricing has not been configured" } };
     }
-    let sanctuaryTaxPct = body.taxPct !== void 0 ? Number(body.taxPct) : void 0;
-    let sanctuaryCommPct = body.commissionPct !== void 0 ? Number(body.commissionPct) : void 0;
-    let sanctuaryCommFlat = body.commissionFlat !== void 0 ? Number(body.commissionFlat) : void 0;
-    if (body.gosalaId || body.gosala) {
-      try {
-        const g = await prisma.gosala.findFirst({
-          where: {
-            OR: [
-              ...body.gosalaId ? [{ id: body.gosalaId }] : [],
-              ...body.gosala ? [{ name: body.gosala }] : []
-            ]
-          }
-        });
-        if (g) {
-          if (sanctuaryTaxPct === void 0) {
-            if (g.taxTreatment === "SECTION_80G_EXEMPT" || g.taxTreatment === "section_80g_exempt") sanctuaryTaxPct = 0;
-            else if (g.taxTreatment === "REDUCED_CHARITY_GST" || g.taxTreatment === "reduced_charity_gst") sanctuaryTaxPct = 5;
-            else if (g.customTaxPct !== null && g.customTaxPct !== void 0) sanctuaryTaxPct = g.customTaxPct;
-          }
-          if (sanctuaryCommPct === void 0 && sanctuaryCommFlat === void 0) {
-            if (g.commissionType === "FIXED_PER_BOOKING" || g.commissionType === "fixed") {
-              sanctuaryCommFlat = g.commissionValue ?? 400;
-            } else if (g.commissionValue !== null && g.commissionValue !== void 0) {
-              sanctuaryCommPct = g.commissionValue;
-            }
-          }
-        }
-      } catch (err) {
-        console.warn("Pricing calculation sanctuary lookup fallback:", err);
-      }
-    }
-    const base = body.baseRate ?? 3500;
     const durationMin = Number(body.durationMin) || cfg.standardMin || 60;
+    if (!Number.isInteger(durationMin) || durationMin < (cfg.standardMin || 60) || durationMin > (cfg.maxDurationMin || 240)) {
+      return { status: 400, body: { error: "Duration is outside the supported service range" } };
+    }
+    const base = animal.price;
     const extraMin = Math.max(0, durationMin - (cfg.standardMin || 60));
-    const unitMin = body.extraUnitMin ?? (cfg.extraUnitMin || 30);
-    const unitRate = body.extraUnitRate ?? (cfg.extraUnitRate || 500);
+    const unitMin = cfg.extraUnitMin || 30;
+    const unitRate = cfg.extraUnitRate || 500;
     const extraUnits = Math.ceil(extraMin / unitMin);
     const extraTime = extraUnits * unitRate;
-    const distanceKm = Number(body.distanceKm) || 0;
-    const freeKm = body.freeKm !== void 0 ? Number(body.freeKm) : cfg.freeKm || 5;
-    const perKm = body.perKm !== void 0 ? Number(body.perKm) : cfg.perKm || 50;
+    const destinationLat = Number(body.destinationLat);
+    const destinationLng = Number(body.destinationLng);
+    if (!Number.isFinite(destinationLat) || destinationLat < -90 || destinationLat > 90 || !Number.isFinite(destinationLng) || destinationLng < -180 || destinationLng > 180) {
+      return { status: 400, body: { error: "A valid service destination is required" } };
+    }
+    if (gosala.latitude === null || gosala.longitude === null) {
+      return { status: 503, body: { error: "Gaushala location is not configured for distance pricing" } };
+    }
+    let route;
+    try {
+      route = await getOrFetchRoadRoute(
+        [gosala.latitude, gosala.longitude],
+        [destinationLat, destinationLng],
+        { allowFallback: false }
+      );
+    } catch {
+      return { status: 503, body: { error: "Distance pricing is temporarily unavailable" } };
+    }
+    const distanceKm = route.distanceKm;
+    const animalRadius = metadataObject(animal.metadata).maxRadiusKm;
+    const maxRadius = Math.min(cfg.maxRadiusKm ?? 500, Number.isInteger(animalRadius) && animalRadius > 0 ? animalRadius : 500);
+    if (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > maxRadius) {
+      return { status: 400, body: { error: "Service destination is outside the supported range" } };
+    }
+    const freeKm = cfg.freeKm ?? 5;
+    const perKm = cfg.perKm ?? 50;
     const chargeableKm = Math.max(
       0,
       Math.round((distanceKm - freeKm) * 10) / 10
     );
-    const transport = Math.round(chargeableKm * perKm / 10) * 10;
-    const addons = Number(body.addonsCost) || 0;
-    const discount = Number(body.discount) || 0;
+    const distanceCharge = chargeableKm * perKm;
+    const transport = cfg.rounding === "Nearest \u20B91" ? Math.round(distanceCharge) : cfg.rounding === "Round up \u20B950" ? Math.ceil(distanceCharge / 50) * 50 : Math.round(distanceCharge / 10) * 10;
+    const selectedAddons = Array.isArray(body.selectedAddons) ? body.selectedAddons : [];
+    if (selectedAddons.length > 20 || body.discount !== void 0 && Number(body.discount) !== 0) {
+      return { status: 400, body: { error: "Discounts are not available through this quote flow" } };
+    }
+    const defaultOfferingPrices = {
+      "item-mala": 150,
+      "item-fodder": 120,
+      "item-chunni": 300,
+      "item-jaggery": 180,
+      "item-ghee": 950,
+      "item-dhoop": 200,
+      "item-puja-kit": 450
+    };
+    const selectedIds = selectedAddons.map((item) => String(item?.id || ""));
+    if (selectedIds.some((id) => !id) || new Set(selectedIds).size !== selectedIds.length) {
+      return { status: 400, body: { error: "Invalid or duplicate offering selection" } };
+    }
+    const configured = metadataObject(gosala.metadata).items;
+    const hasCatalog = Array.isArray(configured);
+    const offerings = hasCatalog ? configured : selectedIds.length ? await prisma.gosalaOffering.findMany({ where: { gosalaId: gosala.id, id: { in: selectedIds } } }) : [];
+    const offeringById = new Map(offerings.filter((item) => item && typeof item.id === "string").map((item) => [item.id, item]));
+    let addons = 0;
+    for (const item of selectedAddons) {
+      const id = String(item.id);
+      const quantity = Number(item.qty);
+      const offering = offeringById.get(id);
+      if (offering && !offering.inStock) {
+        return { status: 409, body: { error: "An offering is out of stock" } };
+      }
+      const price = offering ? offering.price : hasCatalog ? void 0 : defaultOfferingPrices[id];
+      const maxQty = offering ? offering.maxQty : 10;
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > maxQty || !Number.isSafeInteger(price) || price < 0) {
+        return { status: 400, body: { error: "An offering is unavailable or has an invalid quantity" } };
+      }
+      addons += price * quantity;
+    }
+    const pairSurcharge = body.pairService === true ? Math.max(0, (gosala.basePairPrice ?? 4800) - (gosala.baseCowPrice ?? animal.price)) : 0;
+    if (body.pairService === true) {
+      if (animal.type !== "COW") return { status: 400, body: { error: "Calf pair service is only available with a cow" } };
+      addons += pairSurcharge;
+    }
+    const discount = 0;
     const subtotal = Math.max(0, base + extraTime + transport + addons - discount);
-    const taxPct = sanctuaryTaxPct !== void 0 ? sanctuaryTaxPct : cfg.taxPct || 12;
+    const taxPct = gosala.taxTreatment === "SECTION_80G_EXEMPT" || gosala.taxTreatment === "section_80g_exempt" ? 0 : gosala.taxTreatment === "REDUCED_CHARITY_GST" || gosala.taxTreatment === "reduced_charity_gst" ? 5 : gosala.customTaxPct ?? cfg.taxPct ?? 12;
     const tax = Math.round(subtotal * taxPct / 100);
     const total = subtotal + tax;
-    const commissionPct = sanctuaryCommPct !== void 0 ? sanctuaryCommPct : cfg.commissionPct || 20;
+    const { platformBp } = await getWalletConfig();
+    const commissionPct = getPlatformBpFor(gosala, platformBp) / 100;
     const sevaTotal = base + extraTime;
-    const commission = sanctuaryCommFlat !== void 0 && sanctuaryCommFlat !== null ? sanctuaryCommFlat : Math.round(sevaTotal * commissionPct / 100);
+    const commission = Math.min(subtotal, Math.max(0, Math.round(isFixedCommission(gosala.commissionType) ? gosala.commissionValue ?? 400 : sevaTotal * commissionPct / 100)));
     const passThrough = transport + addons;
-    const gosalaPayable = Math.max(0, sevaTotal - commission) + passThrough;
+    const gosalaPayable = sevaTotal + passThrough - commission;
     const pricingResult = {
       status: 200,
       body: {
@@ -8053,9 +7396,12 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
         addons,
         tax,
         discount,
+        pairSurcharge,
         total,
         commission,
         commissionPct,
+        taxPct,
+        distanceKm,
         gosalaPayable,
         freeKmSnapshot: freeKm,
         perKmSnapshot: perKm,
@@ -8064,17 +7410,19 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       }
     };
     const quoteToken = authUser ? issueQuote(authUser.userId, {
-      gosalaId: body.gosalaId,
-      gosala: body.gosala,
-      animal: body.animal,
+      gosalaId: gosala.id,
+      gosala: gosala.name,
+      animalId: animal.id,
+      animal: animal.name,
       durationMin,
-      distanceKm,
+      pairService: body.pairService === true,
+      selectedAddons: selectedAddons.map((item) => ({ id: String(item.id), qty: Number(item.qty) })),
       ...pricingResult.body
     }) : void 0;
     return { ...pricingResult, body: { ...pricingResult.body, quoteToken } };
   }
   if (method === "POST" && pathname === "/api/payments/razorpay/order") {
-    const denied = requireRole("customer", "admin", "super_admin");
+    const denied = requireRole("customer");
     if (denied) return denied;
     try {
       const quoteToken = String(body.quoteToken || "");
@@ -8083,10 +7431,32 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0) {
         return { status: 400, body: { error: "Quote has an invalid payment amount" } };
       }
+      const holdId = String(body.holdId || "");
+      const hold = await prisma.temporarySlotHold.findFirst({
+        where: {
+          id: holdId,
+          customerId: authUser.userId,
+          animalId: quote.animalId,
+          durationMin: quote.durationMin,
+          status: "ACTIVE",
+          expiresAt: { gt: /* @__PURE__ */ new Date() }
+        },
+        select: { animalId: true, date: true, startTime: true, durationMin: true }
+      });
+      if (!hold) return { status: 409, body: { error: "Reserve the quoted service before starting payment" } };
+      const slot = await checkAnimalSlot(
+        prisma,
+        hold.animalId,
+        expandDateCandidates(hold.date),
+        hold.startTime,
+        hold.durationMin,
+        authUser.userId
+      );
+      if (!slot.available) return { status: 409, body: { error: slot.reason } };
       const result = await createPaymentOrder({
         customerId: authUser.userId,
         quoteToken,
-        holdId: String(body.holdId || ""),
+        holdId,
         amountPaise
       });
       const isSynthetic = result.orderId.startsWith("order_test_") || !process.env.RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY_ID.includes("synthetic");
@@ -8096,16 +7466,19 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     }
   }
   if (method === "POST" && pathname === "/api/payments/razorpay/synthetic-proof") {
+    if (process.env.NODE_ENV === "production") {
+      return { status: 404, body: { ok: false, error: "Synthetic payments are unavailable" } };
+    }
     const denied = requireRole("customer", "admin", "super_admin");
     if (denied) return denied;
     const orderId = String(body.orderId || "");
-    const amountPaise = Number(body.amountPaise) || 0;
-    if (!orderId) {
-      return { status: 400, body: { error: "Missing orderId" } };
+    const amountPaise = Number(body.amountPaise);
+    if (!/^order_(test|synthetic)_[A-Za-z0-9_-]+$/.test(orderId) || !Number.isSafeInteger(amountPaise) || amountPaise <= 0) {
+      return { status: 400, body: { error: "A valid synthetic test order and amount are required" } };
     }
-    const paymentId = `pay_test_${crypto9.randomBytes(8).toString("hex")}`;
+    const paymentId = `pay_test_${crypto10.randomBytes(8).toString("hex")}`;
     const keySecret = process.env.RAZORPAY_KEY_SECRET || "gomaa_test_secret_2026";
-    const signature = crypto9.createHmac("sha256", keySecret).update(`${orderId}|${paymentId}`).digest("hex");
+    const signature = crypto10.createHmac("sha256", keySecret).update(`${orderId}|${paymentId}`).digest("hex");
     return { status: 200, body: { paymentId, orderId, signature, amountPaise } };
   }
   if (method === "GET" && pathname === "/api/wallet/balance") {
@@ -8143,12 +7516,15 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       };
     }
     const amountPaise = Math.round(amountRupees * 100);
+    const quoteToken = `wallet_topup_${authUser.userId}_${crypto10.randomUUID()}`;
+    const holdId = `wallet_topup_hold_${crypto10.randomUUID()}`;
     try {
       const result = await createPaymentOrder({
         customerId: authUser.userId,
-        quoteToken: `wallet_topup_${authUser.userId}_${Date.now()}`,
-        holdId: `topup_hold_${authUser.userId}`,
-        amountPaise
+        quoteToken,
+        holdId,
+        amountPaise,
+        purpose: "WALLET_TOPUP"
       });
       return {
         status: 201,
@@ -8171,10 +7547,11 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     if (!paymentId || !orderId || !signature || !amountPaise) {
       return { status: 400, body: { ok: false, error: "Missing required payment verification parameters" } };
     }
-    const expectedPaise = BigInt(amountPaise);
-    if (expectedPaise <= 0n) {
+    const amountNumber = Number(amountPaise);
+    if (!Number.isSafeInteger(amountNumber) || amountNumber <= 0) {
       return { status: 400, body: { ok: false, error: "Invalid payment amount" } };
     }
+    const expectedPaise = BigInt(amountNumber);
     const existingTx = await prisma.walletTransaction.findFirst({
       where: { referenceId: paymentId }
     });
@@ -8184,10 +7561,24 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
         body: { ok: false, error: "This payment has already been credited to a wallet" }
       };
     }
-    const secret = process.env.RAZORPAY_KEY_SECRET || "gomaa_test_secret_2026";
-    const expected = crypto9.createHmac("sha256", secret).update(`${orderId}|${paymentId}`).digest("hex");
-    if (signature !== expected) {
-      return { status: 402, body: { ok: false, error: "Invalid cryptographic payment signature" } };
+    const replayedBooking = await prisma.booking.findFirst({
+      where: { OR: [{ paymentId: String(paymentId) }, { paymentOrderId: String(orderId) }] },
+      select: { id: true }
+    });
+    if (replayedBooking) {
+      return { status: 409, body: { ok: false, error: "This payment order has already been used for a booking" } };
+    }
+    try {
+      await verifyCapturedPayment({
+        paymentId: String(paymentId),
+        orderId: String(orderId),
+        signature: String(signature),
+        customerId: authUser.userId,
+        amountPaise: amountNumber,
+        purpose: "WALLET_TOPUP"
+      });
+    } catch (err) {
+      return { status: 402, body: { ok: false, error: err?.message || "Payment verification failed" } };
     }
     try {
       const creditRes = await creditWallet({
@@ -8212,8 +7603,12 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     }
   }
   if (method === "POST" && (pathname === "/api/wallet/credit" || pathname === "/api/admin/wallet/credit")) {
+    if (!authUser) return { status: 401, body: { ok: false, error: "Authentication required" } };
     const denied = requireRole("super_admin", "admin");
     if (denied) return denied;
+    if (process.env.NODE_ENV === "production" || process.env.VERCEL) {
+      return { status: 410, body: { ok: false, error: "Test wallet credits are disabled in deployed environments" } };
+    }
     const { userId, email, amountRupees, purpose, description } = body;
     const query2 = (userId || email || "").trim();
     if (!query2) {
@@ -8273,42 +7668,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     }
   }
   if (method === "POST" && pathname === "/api/wallet/withdraw") {
-    if (!authUser || !authUser.userId) {
-      return { status: 401, body: { ok: false, error: "Authentication required" } };
-    }
-    const { amountRupees, mode, bankName, accountMasked, ifsc } = body;
-    const amount2 = Number(amountRupees);
-    if (isNaN(amount2) || amount2 <= 0) {
-      return { status: 400, body: { ok: false, error: "Withdrawal amount in \u20B9 must be greater than zero" } };
-    }
-    try {
-      const balance = await getWalletBalance(authUser.userId);
-      if (amount2 > balance.balanceRupees) {
-        return { status: 400, body: { ok: false, error: `Insufficient wallet balance: \u20B9${balance.balanceRupees}` } };
-      }
-      const amountPaise = BigInt(Math.round(amount2 * 100));
-      const idempotencyKey = `withdraw_${authUser.userId}_${Date.now()}_${Math.floor(Math.random() * 1e5)}`;
-      const debitRes = await debitWallet({
-        userId: authUser.userId,
-        amountPaise,
-        purpose: "ADJUSTMENT",
-        idempotencyKey,
-        description: `Disbursed \u20B9${amount2} via ${mode || "IMPS"} to ${bankName || "Bank"} (${accountMasked || "Account"})`,
-        metadata: { mode, bankName, accountMasked, ifsc, action: "WITHDRAWAL" }
-      });
-      const updatedBalance = await getWalletBalance(authUser.userId);
-      return {
-        status: 200,
-        body: {
-          ok: true,
-          message: `Successfully disbursed \u20B9${amount2} via ${mode || "IMPS"}`,
-          balance: updatedBalance,
-          ...debitRes
-        }
-      };
-    } catch (err) {
-      return { status: 500, body: { ok: false, error: err.message || "Failed to process withdrawal" } };
-    }
+    return { status: 410, body: { error: "Submit an OTP-verified request through the wallet withdrawals screen" } };
   }
   if (method === "POST" && pathname === "/api/payments/webhook") {
     const webhookSignature = headers?.["x-razorpay-signature"] || headers?.["X-Razorpay-Signature"];
@@ -8401,67 +7761,23 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       if (gosala) where.gosalaName = { contains: gosala, mode: "insensitive" };
       if (customer) where.customerName = { contains: customer, mode: "insensitive" };
       if (status) where.status = toPrismaStatus(status);
-      if (authUser?.role === "manager") {
-        const assignments = await prisma.gosalaManagerAssignment.findMany({
-          where: { userId: authUser.userId, status: "Active" },
-          include: { gosala: true }
-        });
-        const dbNames = assignments.map((a) => a.gosala?.name).filter(Boolean);
-        const myAssignedNames = Array.from(/* @__PURE__ */ new Set([...dbNames, ...authUser.gosalaNames || []]));
-        if (myAssignedNames.length === 0) {
-          return { status: 200, body: { ok: true, bookings: [] } };
-        }
-        where.OR = myAssignedNames.map((gn) => ({
-          gosalaName: { equals: gn, mode: "insensitive" }
-        }));
-      } else if (authUser?.role === "admin") {
-        const adminEmail = (authUser.email || "").toLowerCase().trim();
-        const adminId = authUser.userId || "";
-        const allGosalas = await prisma.gosala.findMany({ where: { isActive: true } });
-        const myGosalaNames = allGosalas.filter((g) => {
-          const meta = g.metadata && typeof g.metadata === "object" ? g.metadata : getGosalaMeta(g.id, g.name);
-          const gEmail = (g.adminEmail || meta.governingAdminEmail || meta.adminEmail || "").toLowerCase().trim();
-          const gAdminId = g.adminId || meta.adminId;
-          if (gAdminId && adminId && gAdminId !== adminId) return false;
-          if (gEmail && adminEmail && gEmail !== adminEmail) return false;
-          const idMatch = Boolean(adminId && gAdminId === adminId);
-          const emailMatch = Boolean(adminEmail && gEmail === adminEmail);
-          return idMatch || emailMatch;
-        }).map((g) => g.name);
-        if (myGosalaNames.length === 0) {
-          return { status: 200, body: { ok: true, bookings: [] } };
-        }
-        where.OR = myGosalaNames.map((gn) => ({
-          gosalaName: { equals: gn, mode: "insensitive" }
-        }));
-      } else if (authUser?.role === "super_admin") {
-        if (query.get("gosala")) {
-          where.gosalaName = { contains: query.get("gosala"), mode: "insensitive" };
-        }
+      if (authUser?.role === "manager" || authUser?.role === "admin") {
+        const portfolio = await gosalasFor(authUser);
+        where.gosalaId = { in: portfolio.map((g) => g.id) };
       } else if (authUser?.role === "driver") {
         where.OR = [
-          { driverId: authUser.userId },
-          { driver: { name: { equals: authUser.name, mode: "insensitive" } } },
-          { driverPhone: { equals: authUser.phone || authUser.email, mode: "insensitive" } },
-          {
-            driverId: null,
-            status: { in: ["CONFIRMED", "ADMIN_REVIEW", "PAYMENT_VERIFIED"] }
-          }
+          { driverId: authUser.userId, status: { in: ["CONFIRMED", "IN_SERVICE", "COMPLETED", "CANCELLED"] } },
+          { driverId: null, status: "CONFIRMED" }
         ];
       } else if (authUser?.role === "customer") {
-        where.OR = [
-          { customerId: authUser.userId },
-          ...authUser.phone ? [{ customerPhone: { equals: authUser.phone, mode: "insensitive" } }] : [],
-          ...authUser.email ? [{ customerPhone: { equals: authUser.email, mode: "insensitive" } }] : [],
-          { customerName: { equals: authUser.name, mode: "insensitive" } }
-        ];
+        where.customerId = authUser.userId;
       }
       const bookings = await prisma.booking.findMany({
         where: Object.keys(where).length > 0 ? where : void 0,
         include: { driver: true, auditTrails: true },
         orderBy: { createdAt: "desc" }
       });
-      return { status: 200, body: { bookings: bookings.map(formatBooking) } };
+      return { status: 200, body: { bookings: bookings.map((booking) => formatBooking(booking, authUser?.role === "customer" && booking.customerId === authUser.userId)) } };
     } catch (err) {
       console.warn("[GET /api/bookings] DB fallback notice:", err?.message);
       return { status: 200, body: { bookings: [] } };
@@ -8471,7 +7787,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     const b = body.booking;
     if (!b || !b.id)
       return { status: 400, body: { error: "Missing booking payload" } };
-    if (authUser?.role !== "customer" && !["admin", "super_admin"].includes(authUser?.role || "")) {
+    if (authUser?.role !== "customer") {
       return { status: 403, body: { error: "Only customers may create bookings" } };
     }
     const quoteToken = body.quoteToken || b.quoteToken;
@@ -8483,57 +7799,45 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       return { status: 409, body: { error: err.message } };
     }
     const quoteAnimal = String(quote.animal || "").trim().toLowerCase();
-    const bAnimal = String(b.animal || "").trim().toLowerCase();
-    const bAnimalName = String(b.animalName || "").trim().toLowerCase();
-    const animalMatches = quoteAnimal === bAnimal || bAnimal.startsWith(quoteAnimal) || quoteAnimal.startsWith(bAnimal) || bAnimalName && (bAnimalName === quoteAnimal || bAnimalName.includes(quoteAnimal) || quoteAnimal.includes(bAnimalName));
-    if (quote.gosala !== b.gosala || !animalMatches || quote.durationMin !== Number(b.durationMin)) {
+    const bAnimal = String(b.animalName || b.animal || "").trim().toLowerCase();
+    if (quote.gosala !== b.gosala || b.gosalaId && quote.gosalaId !== b.gosalaId || b.animalId && quote.animalId !== b.animalId || !(bAnimal === quoteAnimal || bAnimal.startsWith(`${quoteAnimal} `) || quoteAnimal.startsWith(`${bAnimal} `)) || quote.durationMin !== Number(b.durationMin) || quote.distanceKm !== Number(b.distanceKm)) {
       return { status: 409, body: { error: "Booking no longer matches the quoted service" } };
     }
     if (authUser.role === "customer" && b.customer && b.customer.trim().toLowerCase() !== authUser.name.trim().toLowerCase()) {
       return { status: 403, body: { error: "Booking customer does not match authenticated account" } };
     }
-    const effectiveTaxPct = Number(
-      b.taxPct ?? quote.taxPct ?? (quote.tax !== void 0 && quote.base !== void 0 && Number(quote.base) + Number(quote.extraTime || 0) + Number(quote.transport || 0) + Number(quote.addons || 0) > 0 ? Math.round(Number(quote.tax) * 100 / (Number(quote.base) + Number(quote.extraTime || 0) + Number(quote.transport || 0) + Number(quote.addons || 0))) : void 0)
+    const quoteMoneyPairs = [
+      [b.base, quote.base],
+      [b.extraTime, quote.extraTime],
+      [b.transport, quote.transport],
+      [b.addons, quote.addons],
+      [b.tax, quote.tax],
+      [b.discount ?? 0, quote.discount],
+      [b.total, quote.total],
+      [b.commissionSnapshot, quote.commission],
+      [b.commissionPct, quote.commissionPct],
+      [b.taxPct, quote.taxPct],
+      [b.freeKmSnapshot, quote.freeKmSnapshot],
+      [b.perKmSnapshot, quote.perKmSnapshot],
+      [b.extraUnitRateSnapshot, quote.extraUnitRateSnapshot],
+      [b.pairSurcharge ?? 0, quote.pairSurcharge ?? 0]
+    ];
+    const moneyMatches = quoteMoneyPairs.every(
+      ([submitted, quoted]) => Number.isFinite(Number(submitted)) && Number(submitted) === Number(quoted)
     );
-    const calculated = calculateBookingPrice({
-      baseRate: Number(b.base) || 0,
-      durationMin: Number(b.durationMin) || 60,
-      distanceKm: Number(b.distanceKm) || 0,
-      addonsCost: Number(b.addons) || 0,
-      discount: Number(b.discount) || 0,
-      taxPct: Number.isFinite(effectiveTaxPct) ? effectiveTaxPct : void 0,
-      commissionPct: Number(b.commissionPct) || 20,
-      freeKm: Number(b.freeKmSnapshot) || void 0,
-      perKm: Number(b.perKmSnapshot) || void 0,
-      extraUnitRate: Number(b.extraUnitRateSnapshot) || void 0
-    });
-    const moneyMatches = calculated.total === Number(b.total) && calculated.tax === Number(b.tax) && calculated.transport === Number(b.transport) && calculated.extraTime === Number(b.extraTime) && calculated.commission === Number(b.commissionSnapshot);
-    if (!moneyMatches) {
+    const bookingAddons = Array.isArray(b.selectedAddons) ? b.selectedAddons : [];
+    const bookingAddonSelection = bookingAddons.map((item) => ({ id: String(item.id || ""), qty: Number(item.qty) }));
+    const addonSelectionMatches = JSON.stringify(bookingAddonSelection) === JSON.stringify(quote.selectedAddons || []);
+    if (!moneyMatches || !addonSelectionMatches) {
       return { status: 400, body: { error: "Booking quote is stale or was modified. Recalculate before submitting." } };
     }
-    let payment = body.payment || {};
+    const payment = body.payment || {};
     const expectedPaise = Math.round(Number(quote.total) * 100);
+    if (!Number.isSafeInteger(expectedPaise) || expectedPaise <= 0) {
+      return { status: 400, body: { error: "The quote has an invalid payment amount" } };
+    }
     const isWalletPayment = body.paymentProvider === "WALLET" || b.paymentProvider === "WALLET";
-    if (isWalletPayment) {
-      try {
-        const debitRes = await debitWallet({
-          userId: authUser.userId,
-          amountPaise: expectedPaise,
-          purpose: "BOOKING_PAYMENT",
-          referenceId: b.id,
-          idempotencyKey: `booking_pay_${b.id}`,
-          description: `Devotional Seva Booking payment for ${b.id}`
-        });
-        payment = {
-          paymentId: debitRes.transactionId,
-          orderId: `wallet_ord_${b.id}`,
-          signature: `wallet_sig_${debitRes.transactionId}`,
-          amountPaise: expectedPaise
-        };
-      } catch (err) {
-        return { status: 402, body: { error: err.message || "Wallet payment failed" } };
-      }
-    } else {
+    if (!isWalletPayment) {
       if (!payment.paymentId || !payment.orderId || !payment.signature) {
         return { status: 402, body: { error: "Verified Razorpay payment is required before booking" } };
       }
@@ -8577,62 +7881,47 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
         }
         return { status: 409, body: { error: "Booking request was already processed", booking: formatBooking(existingBooking) } };
       }
-      let customer = null;
-      if (authUser?.role === "customer" && authUser.userId) {
-        customer = await prisma.user.findUnique({ where: { id: authUser.userId } });
+      const customer = await prisma.user.findUnique({ where: { id: authUser.userId } });
+      if (!customer?.isActive || customer.role !== "CUSTOMER") {
+        return { status: 401, body: { error: "Active customer account was not found" } };
       }
-      if (!customer) return { status: 401, body: { error: "Authenticated customer account was not found" } };
-      let gosala = await prisma.gosala.findFirst({
-        where: {
-          OR: [
-            { name: { equals: b.gosala, mode: "insensitive" } },
-            ...b.gosala ? [{ name: { contains: b.gosala, mode: "insensitive" } }] : []
-          ]
-        }
-      });
-      if (!gosala) {
-        gosala = await prisma.gosala.findFirst({ where: { isActive: true } }) || await prisma.gosala.create({
-          data: {
-            name: b.gosala || "Vedic Gaushala",
-            region: "General Regional Zone",
-            address: b.address || "Gaushala Premises",
-            contactPhone: "+91 98000 00000",
-            contactEmail: "trust@gomaa.in",
-            isActive: true
-          }
-        });
+      const gosala = await prisma.gosala.findUnique({ where: { id: String(quote.gosalaId) } });
+      const animal = await prisma.animal.findUnique({ where: { id: String(quote.animalId) } });
+      if (!gosala?.isActive || !animal?.isActive || animal.gosalaId !== gosala.id) {
+        return { status: 409, body: { error: "Quoted service is no longer available" } };
       }
-      let animal = await prisma.animal.findFirst({
-        where: {
-          OR: [
-            { name: { equals: b.animal, mode: "insensitive" } },
-            ...b.animal ? [{ name: { contains: b.animal, mode: "insensitive" } }] : []
-          ]
-        }
-      });
-      if (!animal) {
-        const animalMeta = getAnimalMeta(b.animal) || {};
-        const aType = b.animalType === "Bull" ? "BULL" : b.animalType === "Calf" ? "CALF" : "COW";
-        animal = await prisma.animal.create({
-          data: {
-            name: b.animal || "Sacred Gir Cow",
-            gosalaId: gosala.id,
-            type: aType,
-            breed: animalMeta.breed || "Indigenous Gir",
-            ageYears: animalMeta.ageYears || 5,
-            healthStatus: "HEALTHY",
-            price: b.base || 3500,
-            isActive: true
-          }
-        });
-      }
-      const created = await prisma.$transaction(async (tx) => {
+      const created = await runLedgerTx(async (tx) => {
         const holdId = body.holdId || b.holdId;
         if (!holdId) throw new Error("Booking hold is required");
+        await tx.$queryRaw`SELECT id FROM animals WHERE id = ${animal.id} FOR UPDATE`;
         const ownedHold = await tx.temporarySlotHold.findUnique({ where: { id: holdId } });
-        if (!ownedHold || ownedHold.customerId !== authUser.userId || ownedHold.status !== "ACTIVE" || ownedHold.expiresAt <= /* @__PURE__ */ new Date()) {
+        if (!ownedHold || ownedHold.customerId !== authUser.userId || ownedHold.animalId !== animal.id || ownedHold.date !== b.date || ownedHold.startTime !== b.start || ownedHold.durationMin !== Number(b.durationMin) || ownedHold.status !== "ACTIVE" || ownedHold.expiresAt <= /* @__PURE__ */ new Date()) {
           throw new Error("Hold is expired, consumed, or not owned by this customer");
         }
+        const heldStart = toMinutes(ownedHold.startTime);
+        const heldEnd = heldStart + ownedHold.durationMin;
+        const slot = await checkAnimalSlot(
+          tx,
+          animal.id,
+          expandDateCandidates(ownedHold.date),
+          ownedHold.startTime,
+          ownedHold.durationMin,
+          authUser.userId
+        );
+        if (!slot.available) throw new LedgerError(slot.reason, "CONFLICT");
+        const claimedHold = await tx.temporarySlotHold.updateMany({
+          where: { id: holdId, customerId: authUser.userId, animalId: animal.id, status: "ACTIVE", expiresAt: { gt: /* @__PURE__ */ new Date() } },
+          data: { status: "CONSUMED", consumedAt: /* @__PURE__ */ new Date() }
+        });
+        if (claimedHold.count !== 1) throw new Error("Hold was already consumed");
+        const walletDebit = isWalletPayment ? await debitWallet({
+          userId: customer.id,
+          amountPaise: expectedPaise,
+          purpose: "BOOKING_PAYMENT",
+          referenceId: b.id,
+          idempotencyKey: `booking_pay_${b.id}`,
+          description: `Devotional Seva Booking payment for ${b.id}`
+        }, tx) : null;
         const createdBooking = await tx.booking.create({
           data: {
             id: b.id,
@@ -8640,68 +7929,49 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
             customerName: b.customer || customer.name || "Devotee",
             customerPhone: b.phone || customer.phone || "+91 98000 00000",
             gosalaId: gosala.id,
-            gosalaName: b.gosala,
+            gosalaName: gosala.name,
             animalId: animal.id,
-            animalName: b.animal,
-            animalType: b.animalType === "Cow" ? "COW" : b.animalType === "Bull" ? "BULL" : "CALF",
-            bookingDate: normalizeDateStr(b.date),
-            startTime: b.start || "10:00",
-            endTime: b.end || "11:00",
-            durationMin: Number(b.durationMin) || 60,
+            animalName: animal.name,
+            animalType: animal.type,
+            bookingDate: normalizeDateStr(ownedHold.date),
+            startTime: ownedHold.startTime,
+            endTime: `${String(Math.floor(heldEnd / 60)).padStart(2, "0")}:${String(heldEnd % 60).padStart(2, "0")}`,
+            durationMin: ownedHold.durationMin,
             address: b.address || "Devotee Residence Altar, Hyderabad",
             distanceKm: Number(b.distanceKm) || 0,
-            baseRate: b.base ?? 0,
-            extraTimeFee: b.extraTime ?? 0,
-            transportFee: b.transport ?? 0,
-            addonsFee: b.addons ?? 0,
-            taxFee: b.tax ?? 0,
-            discountFee: b.discount ?? 0,
-            totalAmount: b.total ?? 0,
-            commissionPct: b.commissionPct ?? 20,
-            commissionAmount: b.commissionSnapshot !== void 0 && b.commissionSnapshot !== null ? b.commissionSnapshot : Math.round(
-              ((b.base ?? 0) + (b.extraTime ?? 0)) * (b.commissionPct ?? 20) / 100
-            ),
-            gosalaPayable: Math.max(
-              0,
-              (b.base ?? 0) + (b.extraTime ?? 0) - (b.commissionSnapshot !== void 0 && b.commissionSnapshot !== null ? b.commissionSnapshot : Math.round(
-                ((b.base ?? 0) + (b.extraTime ?? 0)) * (b.commissionPct ?? 20) / 100
-              ))
-            ) + (b.transport ?? 0) + (b.addons ?? 0),
-            status: toPrismaStatus(b.status) || "PAYMENT_VERIFIED",
+            baseRate: quote.base,
+            extraTimeFee: quote.extraTime,
+            transportFee: quote.transport,
+            addonsFee: quote.addons,
+            taxFee: quote.tax,
+            discountFee: quote.discount,
+            totalAmount: quote.total,
+            commissionPct: quote.commissionPct,
+            commissionAmount: quote.commission,
+            gosalaPayable: quote.gosalaPayable,
+            status: "PAYMENT_VERIFIED",
             isPaid: true,
             paymentProvider: isWalletPayment ? "WALLET" : "RAZORPAY",
-            paymentOrderId: payment.orderId,
-            paymentId: payment.paymentId,
-            walletTxId: isWalletPayment ? payment.paymentId : null,
+            paymentOrderId: walletDebit ? `wallet_ord_${b.id}` : payment.orderId,
+            paymentId: walletDebit?.transactionId ?? payment.paymentId,
+            walletTxId: walletDebit?.transactionId ?? null,
             paymentStatus: "CAPTURED",
             paymentCapturedAt: /* @__PURE__ */ new Date(),
-            handoverOtp: b.handoverOtp || String(Math.floor(1e3 + Math.random() * 9e3)),
+            handoverOtp: String(crypto10.randomInt(1e3, 1e4)),
             handoverOtpVerified: false,
-            freeKmSnapshot: b.freeKmSnapshot || 5,
-            perKmSnapshot: b.perKmSnapshot || 50,
-            extraUnitRateSnapshot: b.extraUnitRateSnapshot || 500,
-            commissionSnapshot: b.commissionSnapshot || 0
+            freeKmSnapshot: quote.freeKmSnapshot,
+            perKmSnapshot: quote.perKmSnapshot,
+            extraUnitRateSnapshot: quote.extraUnitRateSnapshot,
+            commissionSnapshot: quote.commission
           },
           include: { driver: true, auditTrails: true }
         });
-        await tx.temporarySlotHold.update({ where: { id: holdId }, data: { status: "CONSUMED", consumedAt: /* @__PURE__ */ new Date() } });
-        return createdBooking;
-      }, { timeout: 2e4, maxWait: 1e4 });
-      try {
         await recordBookingPayment({
-          id: created.id,
-          gosalaId: created.gosalaId,
-          gosalaName: created.gosalaName,
-          customerId: created.customerId,
-          totalAmount: created.totalAmount,
-          taxFee: created.taxFee,
-          paymentProvider: created.paymentProvider,
-          paymentCapturedAt: created.paymentCapturedAt,
-          createdAt: created.createdAt
-        });
-      } catch (settleErr) {
-        console.error(`[wallet] settlement not recorded for ${created.id}:`, settleErr?.message);
-      }
+          ...createdBooking,
+          commissionRupees: quote.commission
+        }, tx);
+        return createdBooking;
+      });
       const formatted = {
         ...formatBooking(created),
         customerEmail: b.customerEmail,
@@ -8753,11 +8023,14 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       const info = bookingInfo(created);
       void notifyUsers([created.customerId], messages.bookingPlaced(info));
       void notifyGosalaTeam(created.gosalaId, messages.bookingNeedsReview(info));
-      return { status: 201, body: { booking: formatted } };
+      return { status: 201, body: { booking: { ...formatted, handoverOtp: created.handoverOtp } } };
     } catch (err) {
+      if (err instanceof LedgerError && (err.code === "INSUFFICIENT_FUNDS" || err.code === "WALLET_INACTIVE")) {
+        return { status: 402, body: { error: err.message } };
+      }
       console.error("Booking creation error in PostgreSQL:", err);
       const message = String(err?.message || "");
-      if (message.includes("Hold is expired") || message.includes("Booking hold is required")) {
+      if (message.includes("Hold is expired") || message.includes("Booking hold is required") || message.includes("Hold was already consumed") || err instanceof LedgerError && err.code === "CONFLICT") {
         return { status: 409, body: { error: message } };
       }
       if (message.includes("Unique constraint") || message.includes("Unique constraint failed")) {
@@ -8766,258 +8039,136 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       return { status: 500, body: { error: "Booking could not be persisted; no booking was created" } };
     }
   }
-  const mgrDecideMatch = pathname.match(
-    /^\/api\/bookings\/([^/]+)\/(manager-decide|manager-confirm)$/
-  );
-  if (method === "POST" && mgrDecideMatch) {
-    const denied = requireRole("manager", "admin", "super_admin");
-    if (denied) return denied;
-    const id = mgrDecideMatch[1];
-    const confirm = body.confirm !== void 0 ? Boolean(body.confirm) : body.action === "approve" || body.action === "confirm";
-    const remark = body.remark || (confirm ? "Feasibility verified." : "Capacity unavailable.");
-    const managerName = body.managerName || authUser?.name || "Gaushala Manager";
-    const isActingManager = Boolean(body.isActingManager) || body.callerRole === "admin" || managerName.toLowerCase().includes("acting");
-    const callerRole = body.callerRole || (isActingManager ? "admin" : "manager");
-    const callerGosala = body.callerGosala;
+  const reviewMatch = pathname.match(/^\/api\/bookings\/([^/]+)\/(manager|admin)-(decide|confirm)$/);
+  if (method === "POST" && reviewMatch && authUser) {
+    const [, id, reviewRole, operation] = reviewMatch;
+    const managerReview = reviewRole === "manager";
+    if (authUser.role !== "admin" && authUser.role !== "super_admin" && !(managerReview && authUser.role === "manager")) {
+      return { status: 403, body: { error: "Insufficient privileges" } };
+    }
+    const decision = typeof body.confirm === "boolean" ? body.confirm : body.action === "reject" ? false : body.action === "approve" || body.action === "confirm" || operation === "confirm" ? true : void 0;
+    if (decision === void 0) return { status: 400, body: { error: "Choose whether to confirm or reject the booking" } };
+    const remark = typeof body.remark === "string" && body.remark.trim() || (decision ? "Booking review approved" : "Booking review declined");
     try {
-      const existingBooking = await prisma.booking.findUnique({ where: { id } });
-      if (!existingBooking) {
-        throw new Error("Booking not found in database, check in-memory fallback");
+      const [booking, actor] = await Promise.all([
+        prisma.booking.findUnique({ where: { id }, select: { gosalaId: true, status: true, isPaid: true, driverId: true } }),
+        prisma.user.findUnique({ where: { id: authUser.userId }, select: { id: true, name: true, role: true, isActive: true } })
+      ]);
+      if (!booking) return { status: 404, body: { error: "Booking not found" } };
+      if (!actor?.isActive || actor.role !== authUser.dbRole && !(actor.role === "SUPER_ADMIN" && authUser.originalRole === "super_admin")) {
+        return { status: 403, body: { error: "An active reviewer account is required" } };
       }
-      if (callerRole === "manager" && callerGosala && existingBooking.gosalaName) {
-        const matches = existingBooking.gosalaName.toLowerCase().includes(callerGosala.toLowerCase()) || callerGosala.toLowerCase().includes(existingBooking.gosalaName.toLowerCase());
-        if (!matches) {
-          return {
-            status: 403,
-            body: {
-              error: `Forbidden: Manager assigned to ${callerGosala} cannot review bookings for ${existingBooking.gosalaName}`
-            }
-          };
-        }
+      const portfolio = authUser.role === "super_admin" ? null : await gosalasFor(authUser);
+      if (portfolio && !portfolio.some((g) => g.id === booking.gosalaId)) {
+        return { status: 403, body: { error: "Booking is outside your Gaushala portfolio" } };
       }
-      let manager = await prisma.user.findFirst({
-        where: { name: managerName }
-      });
-      if (!manager) {
-        manager = await prisma.user.findFirst({
-          where: { role: isActingManager ? "OPERATIONS_ADMIN" : "GOSALA_MANAGER" }
-        });
+      const awaitingManager = booking.status === "PAYMENT_VERIFIED" || booking.status === "MANAGER_REVIEW";
+      const explicitActingReview = !managerReview && awaitingManager && decision && body.actAsManager === true;
+      if (!booking.isPaid || (managerReview ? !awaitingManager : booking.status !== "ADMIN_REVIEW" && !explicitActingReview)) {
+        return { status: 409, body: { error: "The booking is no longer awaiting this review" } };
       }
-      if (!manager) {
-        manager = await prisma.user.create({
+      const actingManager = managerReview && authUser.role !== "manager" || explicitActingReview;
+      const nextStatus = decision ? managerReview ? "ADMIN_REVIEW" : "CONFIRMED" : "REJECTED";
+      const auditAction = managerReview ? decision ? "MANAGER_CONFIRMED" : "MANAGER_REJECTED" : decision ? "ADMIN_CONFIRMED" : "ADMIN_REJECTED";
+      const driverName = !managerReview && decision ? body.driverName || body.driver : void 0;
+      const driver = typeof driverName === "string" && driverName ? await prisma.user.findFirst({
+        where: { name: { equals: driverName, mode: "insensitive" }, role: "DRIVER", isActive: true },
+        select: { id: true }
+      }) : null;
+      if (driverName && !driver) return { status: 400, body: { error: "Choose an active driver" } };
+      const updated = await prisma.$transaction(async (tx) => {
+        const changed = await tx.booking.updateMany({
+          where: { id, status: booking.status, isPaid: true },
           data: {
-            name: managerName,
-            email: `${managerName.toLowerCase().replace(/\s+/g, ".")}@gomaa.in`,
-            phone: "+91 98200 00000",
-            role: isActingManager ? "OPERATIONS_ADMIN" : "GOSALA_MANAGER"
+            status: nextStatus,
+            ...managerReview ? { managerRemark: remark } : { adminRemark: remark },
+            ...driver ? { driverId: driver.id, driverStage: 1 } : {},
+            ...nextStatus === "CONFIRMED" && booking.driverId ? { driverStage: 1 } : {}
           }
         });
-      }
-      const updated = await prisma.booking.update({
-        where: { id },
-        data: {
-          status: confirm ? "ADMIN_REVIEW" : "REJECTED",
-          managerRemark: remark
-        },
-        include: { driver: true, auditTrails: true }
-      });
-      const actorRole = isActingManager ? "OPERATIONS_ADMIN" : "GOSALA_MANAGER";
-      const actorId = manager.id;
-      await prisma.approvalAuditTrail.create({
-        data: {
-          bookingId: id,
-          actorId,
-          actorRole,
-          actorName: managerName,
-          action: confirm ? "MANAGER_CONFIRMED" : "MANAGER_REJECTED",
-          remark: isActingManager ? `[Admin Acting as Manager] ${remark}` : remark
+        if (changed.count !== 1) throw new LedgerError("The booking review has already changed", "CONFLICT");
+        const auditActor = { bookingId: id, actorId: actor.id, actorRole: actor.role };
+        if (explicitActingReview) {
+          await tx.approvalAuditTrail.create({
+            data: { ...auditActor, actorName: actor.name, action: "MANAGER_CONFIRMED", remark: "Feasibility confirmed by the acting manager" }
+          });
         }
+        await tx.approvalAuditTrail.create({
+          data: { ...auditActor, actorName: actor.name, action: auditAction, remark }
+        });
+        return tx.booking.findUniqueOrThrow({ where: { id }, include: { driver: true, auditTrails: true } });
       });
-      const refreshed = await prisma.booking.findUnique({
-        where: { id },
-        include: { driver: true, auditTrails: true }
-      });
-      const formatted = formatBooking(refreshed || updated);
-      if (formatted.managerApproval) {
-        formatted.managerApproval.isActingManager = isActingManager;
-      }
+      const formatted = formatBooking(updated);
+      wsHub.broadcastToChannel(`channel:booking:${id}`, "BOOKING_UPDATED", { booking: formatted });
       wsHub.broadcastToChannel("channel:admin", "ROLE_ALERT", {
         targetRole: "OPERATIONS_ADMIN",
-        title: confirm ? isActingManager ? "Admin Approved Feasibility as Acting Manager" : "Manager Confirmed Feasibility" : "Feasibility Review Rejected",
-        message: `${id}: ${managerName} verified ${updated.animalName} \xB7 Ready for Admin confirmation`,
+        title: managerReview ? decision ? actingManager ? "Acting Manager Confirmed Feasibility" : "Manager Confirmed Feasibility" : "Feasibility Review Rejected" : decision ? "Booking Confirmed by Admin" : "Booking Rejected by Admin",
+        message: `Booking ${id} is now ${formatted.status}.`,
         bookingId: id,
-        priority: confirm ? "HIGH" : "NORMAL",
-        timestamp: (/* @__PURE__ */ new Date()).toISOString()
-      });
-      wsHub.broadcastToChannel(`channel:booking:${id}`, "BOOKING_UPDATED", {
-        booking: formatted
-      });
-      const info = bookingInfo(updated);
-      void notifyGosalaTeam(updated.gosalaId, messages.bookingManagerDecided(info, confirm, remark));
-      if (!confirm) void notifyUsers([updated.customerId], messages.bookingRejected(info, remark));
-      return { status: 200, body: { booking: formatted } };
-    } catch (e) {
-      console.error("[manager-decide] DB error:", e?.message);
-      return { status: 500, body: { error: e?.message || "Failed to update booking review" } };
-    }
-  }
-  const admDecideMatch = pathname.match(
-    /^\/api\/bookings\/([^/]+)\/(admin-decide|admin-confirm)$/
-  );
-  if (method === "POST" && admDecideMatch) {
-    const denied = requireRole("admin", "super_admin");
-    if (denied) return denied;
-    const id = admDecideMatch[1];
-    const confirm = body.confirm !== void 0 ? Boolean(body.confirm) : body.action !== "reject";
-    const remark = body.remark || (confirm ? "Final admin approval granted." : "Rejected by operations admin.");
-    const adminName = body.adminName || authUser?.name || "Operations Admin";
-    let currentStatus = "";
-    try {
-      const existing = await prisma.booking.findUnique({ where: { id } });
-      if (existing) currentStatus = existing.status;
-    } catch {
-    }
-    if (confirm && (currentStatus === "REJECTED" || currentStatus === "Rejected")) {
-      return {
-        status: 400,
-        body: {
-          error: "This booking request was declined by the Gaushala Manager. Gaushala manager rejection is final and cannot be overturned by an Operations Admin."
-        }
-      };
-    }
-    const isPaymentVerified = currentStatus === "PAYMENT_VERIFIED" || currentStatus === "Payment Verified";
-    const effectiveActAsManager = Boolean(body.actAsManager || isPaymentVerified && confirm);
-    try {
-      let adminUser = await prisma.user.findFirst({
-        where: { name: adminName }
-      });
-      if (!adminUser) {
-        adminUser = await prisma.user.findFirst({
-          where: { role: "OPERATIONS_ADMIN" }
-        });
-      }
-      if (!adminUser) {
-        adminUser = await prisma.user.create({
-          data: {
-            name: adminName,
-            email: `${adminName.toLowerCase().replace(/\s+/g, ".")}@gomaa.in`,
-            phone: "+91 98200 11111",
-            role: "OPERATIONS_ADMIN"
-          }
-        });
-      }
-      let driver = null;
-      if (body.driverName || body.driver) {
-        const dName = body.driverName || body.driver;
-        driver = await prisma.user.findFirst({ where: { name: dName } });
-      }
-      if (isPaymentVerified && effectiveActAsManager) {
-        await prisma.approvalAuditTrail.create({
-          data: {
-            bookingId: id,
-            actorId: adminUser.id,
-            actorRole: "OPERATIONS_ADMIN",
-            actorName: `${adminName} (Acting Manager)`,
-            action: "MANAGER_CONFIRMED",
-            remark: "Feasibility confirmed by Admin as Acting Manager"
-          }
-        });
-      }
-      const updated = await prisma.booking.update({
-        where: { id },
-        data: {
-          status: confirm ? "CONFIRMED" : "REJECTED",
-          adminRemark: remark,
-          ...driver ? { driverId: driver.id, driverStage: 1 } : {}
-        },
-        include: { driver: true, auditTrails: true }
-      });
-      if (adminUser) {
-        await prisma.approvalAuditTrail.create({
-          data: {
-            bookingId: id,
-            actorId: adminUser.id,
-            actorRole: "OPERATIONS_ADMIN",
-            actorName: adminUser.name,
-            action: confirm ? "ADMIN_CONFIRMED" : "ADMIN_REJECTED",
-            remark
-          }
-        });
-      }
-      const refreshed = await prisma.booking.findUnique({
-        where: { id },
-        include: { driver: true, auditTrails: true }
-      });
-      const formatted = formatBooking(refreshed || updated);
-      wsHub.broadcastToChannel(`channel:booking:${id}`, "BOOKING_UPDATED", {
-        booking: formatted
-      });
-      wsHub.broadcastToChannel("channel:admin", "ROLE_ALERT", {
-        targetRole: "OPERATIONS_ADMIN",
-        title: confirm ? "Booking Confirmed by Admin" : "Booking Rejected by Admin",
-        message: `Booking ${id} is now CONFIRMED. Ready for driver dispatch.`,
-        bookingId: id,
-        priority: "NORMAL",
+        priority: decision && managerReview ? "HIGH" : "NORMAL",
         timestamp: (/* @__PURE__ */ new Date()).toISOString()
       });
       const info = bookingInfo(updated);
-      void notifyUsers(
-        [updated.customerId],
-        confirm ? messages.bookingConfirmed(info) : messages.bookingRejected(info, remark)
-      );
+      if (managerReview) void notifyGosalaTeam(updated.gosalaId, messages.bookingManagerDecided(info, decision, remark));
+      if (!decision || !managerReview) {
+        void notifyUsers([updated.customerId], decision ? messages.bookingConfirmed(info) : messages.bookingRejected(info, remark));
+      }
       return { status: 200, body: { booking: formatted } };
-    } catch (e) {
-      console.error("[admin-decide] DB error:", e?.message);
-      return { status: 500, body: { error: e?.message || "Failed to update booking approval" } };
+    } catch (error) {
+      if (error instanceof LedgerError && error.code === "CONFLICT") {
+        return { status: 409, body: { error: error.message } };
+      }
+      console.error("[booking review] Failed to save review", error);
+      return { status: 500, body: { error: "Could not save the booking review" } };
     }
   }
   const assignDriverMatch = pathname.match(
     /^\/api\/bookings\/([^/]+)\/assign-driver$/
   );
   if (method === "POST" && assignDriverMatch) {
-    const denied = requireRole("admin", "super_admin", "manager");
+    const denied = requireRole("admin", "super_admin", "manager", "driver");
     if (denied) return denied;
     const id = assignDriverMatch[1];
     const driverName = body.driver || body.driverName;
-    const driverPhone = body.driverPhone;
-    const driverId = body.driverId;
+    const selfAssign = authUser?.role === "driver";
+    const driverId = selfAssign ? authUser.userId : body.driverId;
     try {
       const b = await prisma.booking.findUnique({ where: { id } });
       if (!b) return { status: 404, body: { error: "Booking not found" } };
-      const st = String(b.status).toUpperCase();
-      if (st === "REJECTED" || st === "CANCELLED" || st === "REFUNDED" || st === "DECLINED") {
-        return {
-          status: 400,
-          body: {
-            error: "Cannot assign transportation or driver: this booking has been declined or cancelled. No further actions permitted."
-          }
-        };
+      if (!["PAYMENT_VERIFIED", "MANAGER_REVIEW", "ADMIN_REVIEW", "CONFIRMED"].includes(b.status)) {
+        return { status: 409, body: { error: "Driver assignment is closed for this booking" } };
       }
-      if (authUser?.role === "manager" && !canAccessBooking(authUser, b)) {
-        return { status: 403, body: { error: "Access denied: booking belongs to another Gaushala" } };
+      if (selfAssign && (b.status !== "CONFIRMED" || b.driverId && b.driverId !== driverId)) {
+        return { status: 409, body: { error: "This trip is unavailable" } };
       }
-      const driver = await prisma.user.findFirst({
+      if (authUser?.role === "manager" || authUser?.role === "admin") {
+        const portfolio = await gosalasFor(authUser);
+        if (!portfolio.some((g) => g.id === b.gosalaId)) {
+          return { status: 403, body: { error: "Booking is outside your Gaushala portfolio" } };
+        }
+      }
+      if (!driverId && !driverName) return { status: 400, body: { error: "Choose an active driver" } };
+      const drivers = await prisma.user.findMany({
         where: {
-          OR: [
-            ...driverId ? [{ id: driverId }] : [],
-            ...driverName ? [{ name: { equals: driverName, mode: "insensitive" } }] : [],
-            ...driverPhone ? [{ phone: { equals: driverPhone, mode: "insensitive" } }] : []
-          ]
+          role: "DRIVER",
+          isActive: true,
+          ...driverId ? { id: String(driverId) } : { name: { equals: String(driverName), mode: "insensitive" } }
+        },
+        take: 2
+      });
+      if (drivers.length !== 1) return { status: 400, body: { error: "Choose a uniquely identified active driver" } };
+      const [driver] = drivers;
+      const assigned = await prisma.booking.updateMany({
+        where: { id, status: b.status, driverId: b.driverId, driverStage: b.driverStage },
+        data: {
+          driverId: driver.id,
+          driverStage: b.status === "CONFIRMED" ? Math.max(1, b.driverStage) : 0,
+          driverPhone: driver.phone
         }
       });
-      const updated = await prisma.booking.update({
+      if (assigned.count !== 1) return { status: 409, body: { error: "Driver assignment has changed. Refresh and try again." } };
+      const updated = await prisma.booking.findUniqueOrThrow({
         where: { id },
-        data: {
-          driverId: driver?.id || null,
-          driverStage: 1,
-          status: "CONFIRMED",
-          driverPhone: body.driverPhone || driver?.phone || "+91 98490 23456",
-          driverVehiclePlate: body.driverVehiclePlate || "TS 09 EA 4402",
-          driverVehicleModel: body.driverVehicleModel || "Force Traveller Cattle Ambulance",
-          driverRating: body.driverRating ?? 4.9,
-          driverTotalTrips: body.driverTotalTrips ?? 184,
-          driverAvatar: body.driverAvatar || null
-        },
         include: { driver: true, auditTrails: true }
       });
       const formatted = formatBooking(updated);
@@ -9050,12 +8201,14 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     try {
       const b = await prisma.booking.findUnique({ where: { id } });
       if (!b) return { status: 404, body: { error: "Booking not found" } };
-      const st = String(b.status).toUpperCase();
-      if (st === "REJECTED" || st === "CANCELLED" || st === "REFUNDED" || st === "DECLINED") {
-        return { status: 400, body: { error: "Cannot advance transit for a cancelled or declined booking." } };
+      if (!await canOperateBooking(authUser, b)) {
+        return { status: 403, body: { error: "You cannot change this trip's stage" } };
       }
-      if (authUser?.role === "manager" && !canAccessBooking(authUser, b)) {
-        return { status: 403, body: { error: "Access denied: booking belongs to another Gaushala" } };
+      if (!b.driverId || !["CONFIRMED", "IN_SERVICE"].includes(b.status)) {
+        return { status: 409, body: { error: "The trip is not ready to advance" } };
+      }
+      if (b.driverStage === 1) {
+        return { status: 409, body: { error: "The Gaushala must confirm boarding before transit starts" } };
       }
       if (b.driverStage === 5 && !b.handoverOtpVerified) {
         return {
@@ -9068,7 +8221,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       const stage = Math.min(b.driverStage + 1, 9);
       const status = stage >= 9 ? "COMPLETED" : stage >= 6 ? "IN_SERVICE" : b.status;
       const updated = await prisma.booking.update({
-        where: { id },
+        where: { id, status: b.status, driverStage: b.driverStage, driverId: b.driverId },
         data: {
           driverStage: stage,
           status
@@ -9086,6 +8239,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       });
       return { status: 200, body: { booking: formatted } };
     } catch (e) {
+      if (e?.code === "P2025") return { status: 409, body: { error: "The trip's stage has changed" } };
       console.error("[advance-stage] DB error:", e?.message);
       return { status: 500, body: { error: e?.message || "Failed to advance stage" } };
     }
@@ -9094,18 +8248,24 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     /^\/api\/bookings\/([^/]+)\/(set-stage|driver-stage)$/
   );
   if (method === "POST" && setStageMatch) {
+    if (process.env.NODE_ENV === "production") {
+      return { status: 404, body: { error: "Trip stage reset is unavailable" } };
+    }
     const denied = requireRole("driver", "admin", "super_admin", "manager");
     if (denied) return denied;
     const id = setStageMatch[1];
-    const targetStage = typeof body.stage === "number" ? body.stage : 4;
+    const targetStage = body.stage;
+    if (!Number.isInteger(targetStage) || targetStage < 1 || targetStage > 9) {
+      return { status: 400, body: { error: "Choose a valid trip stage" } };
+    }
     const b = await prisma.booking.findUnique({ where: { id } });
     if (!b) return { status: 404, body: { error: "Booking not found" } };
     const st = String(b.status).toUpperCase();
     if (st === "REJECTED" || st === "CANCELLED" || st === "REFUNDED" || st === "DECLINED") {
       return { status: 400, body: { error: "Cannot set transit stage: booking is cancelled or declined." } };
     }
-    if (authUser?.role === "manager" && !canAccessBooking(authUser, b)) {
-      return { status: 403, body: { error: "Access denied: booking belongs to another Gaushala" } };
+    if (!await canOperateBooking(authUser, b)) {
+      return { status: 403, body: { error: "You cannot change this trip's stage" } };
     }
     const status = targetStage >= 9 ? "COMPLETED" : targetStage >= 4 ? "IN_SERVICE" : "CONFIRMED";
     const updated = await prisma.booking.update({
@@ -9145,8 +8305,13 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     if (!booking) {
       return { status: 404, body: { success: false, error: "Booking not found" } };
     }
-    const expectedOtp = String(booking.handoverOtp || "4819").trim();
-    if (submittedOtp !== expectedOtp) {
+    if (!await canOperateBooking(authUser, booking)) {
+      return { status: 403, body: { success: false, error: "You cannot verify handover for this trip" } };
+    }
+    if (booking.driverStage !== 5 || !booking.driverId || !["CONFIRMED", "IN_SERVICE"].includes(booking.status)) {
+      return { status: 409, body: { success: false, error: "The trip is not awaiting handover" } };
+    }
+    if (!booking.handoverOtp || submittedOtp !== booking.handoverOtp) {
       return {
         status: 400,
         body: {
@@ -9158,7 +8323,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     const verifiedAt = /* @__PURE__ */ new Date();
     try {
       const updated = await prisma.booking.update({
-        where: { id },
+        where: { id, driverStage: 5, status: booking.status, driverId: booking.driverId },
         data: {
           handoverOtpVerified: true,
           handoverOtpVerifiedAt: verifiedAt,
@@ -9167,11 +8332,11 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
           status: "IN_SERVICE",
           auditTrails: {
             create: {
-              actorRole: "DRIVER",
-              actorName: booking.driver?.name || "Assigned Gosevak",
-              actorId: booking.driverId || "DRV-102",
+              actorRole: authUser.dbRole,
+              actorName: authUser.name,
+              actorId: authUser.userId,
               action: "HANDOVER_VERIFIED",
-              remark: `Customer Handover OTP verified (${submittedOtp}). Sacred Bovine received by devotee at ${verifiedAt.toLocaleTimeString("en-IN")}.`
+              remark: "Customer handover verified."
             }
           }
         },
@@ -9210,58 +8375,38 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     const denied = requireRole("manager", "admin", "super_admin");
     if (denied) return denied;
     const id = handoverBovineMatch[1];
-    const managerName = body.managerName || authUser?.name || "Gaushala Manager";
-    const handedAt = /* @__PURE__ */ new Date();
     try {
-      const existing = await prisma.booking.findUnique({ where: { id } });
-      if (!existing) {
-        return { status: 404, body: { error: "Booking not found" } };
+      const existing = await prisma.booking.findUnique({ where: { id }, include: { driver: true, auditTrails: true } });
+      if (!existing) return { status: 404, body: { error: "Booking not found" } };
+      if (!await canOperateBooking(authUser, existing)) return { status: 403, body: { error: "Booking is outside your portfolio" } };
+      const current = formatBooking(existing);
+      if (current.bovineHandedOver) return { status: 200, body: { success: true, booking: current } };
+      if (existing.status !== "CONFIRMED" || existing.driverStage !== 1 || !existing.driverId) {
+        return { status: 409, body: { error: "Assign a driver and confirm the booking before boarding" } };
       }
-      if (existing.status === "REJECTED") {
-        return { status: 400, body: { error: "Cannot handover bovine for a rejected booking" } };
-      }
-      let actor = authUser?.userId ? await prisma.user.findUnique({ where: { id: authUser.userId } }) : null;
-      if (!actor) {
-        actor = await prisma.user.findFirst({
-          where: { role: { in: ["GOSALA_MANAGER", "OPERATIONS_ADMIN", "SUPER_ADMIN"] } }
-        });
-      }
+      const actor = await prisma.user.findUnique({ where: { id: authUser.userId } });
+      if (!actor?.isActive) return { status: 403, body: { error: "An active staff account is required" } };
       const updated = await prisma.booking.update({
-        where: { id },
+        where: { id, status: "CONFIRMED", driverStage: 1, driverId: existing.driverId },
         data: {
-          driverStage: Math.max(existing.driverStage || 0, 2),
-          status: "IN_SERVICE",
-          ...actor ? {
-            auditTrails: {
-              create: {
-                actorRole: actor.role || "GOSALA_MANAGER",
-                actorName: managerName || actor.name,
-                actorId: actor.id,
-                action: "STAGE_ADVANCED",
-                remark: `Sacred Bovine boarded and safely handed over to transit pilot by ${managerName || actor.name}. Live GPS tracking activated for devotee.`
-              }
-            }
-          } : {}
+          driverStage: 2,
+          auditTrails: { create: {
+            actorId: actor.id,
+            actorRole: actor.role,
+            actorName: actor.name,
+            action: "STAGE_ADVANCED",
+            remark: "Animal handed over to the assigned driver."
+          } }
         },
         include: { driver: true, auditTrails: true }
       });
-      const formatted = formatBooking(updated);
-      wsHub.broadcastToChannel(`channel:booking:${id}`, "BOVINE_HANDED_OVER", {
-        bookingId: id,
-        bovineHandedOver: true,
-        bovineHandedOverAt: handedAt.toISOString(),
-        driverStage: 2,
-        status: "In Service"
-      });
-      wsHub.broadcastToChannel(`channel:booking:${id}`, "STAGE_CHANGED", {
-        bookingId: id,
-        stage: 2,
-        status: "In Service"
-      });
-      return { status: 200, body: { success: true, booking: formatted } };
-    } catch (e) {
-      console.warn("[handover-bovine] DB notice:", e?.message);
-      return { status: 200, body: { success: true } };
+      const booking = formatBooking(updated);
+      wsHub.broadcastToChannel(`channel:booking:${id}`, "BOOKING_UPDATED", { booking });
+      return { status: 200, body: { success: true, booking } };
+    } catch (err) {
+      if (err?.code === "P2025") return { status: 409, body: { error: "The trip has already changed. Refresh and try again." } };
+      console.error("[handover-bovine]", err);
+      return { status: 503, body: { error: "Could not save the boarding confirmation" } };
     }
   }
   const telemetryMatch = pathname.match(/^\/api\/bookings\/([^/]+)\/telemetry$/);
@@ -9440,6 +8585,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
         },
         orderBy: { createdAt: "desc" }
       });
+      managerUsers = managerUsers.filter((user) => !metadataObject(user.metadata).archivedAt);
       if (authUser?.role === "manager") {
         managerUsers = managerUsers.filter(
           (u) => u.id === authUser.userId || u.email?.toLowerCase() === authUser.email?.toLowerCase()
@@ -9495,6 +8641,13 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
   }
   if (method === "POST" && pathname === "/api/managers") {
     try {
+      const rawGosalas = Array.isArray(body.gosalas) ? body.gosalas : body.gosala ? [body.gosala] : [];
+      if (authUser?.role === "admin") {
+        const portfolio = await gosalasFor(authUser);
+        if (!rawGosalas.length || rawGosalas.some((key) => !portfolio.some((g) => g.id === key || g.name === key))) {
+          return { status: 403, body: { ok: false, error: "Choose Gaushalas in your operational portfolio" } };
+        }
+      }
       const email = (body.email || `manager_${Date.now()}@gomaa.in`).trim().toLowerCase();
       const cleanName = (body.name || "Gaushala Manager").trim();
       const cleanPhone = (body.phone || "+91 98000 00000").trim();
@@ -9506,9 +8659,18 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
           ]
         }
       });
+      if (user && (user.role !== "GOSALA_MANAGER" || !await canManageCustodian(authUser, user.id))) {
+        return { status: 403, body: { ok: false, error: "This account is outside your manager portfolio" } };
+      }
       const rawPassword = typeof body.password === "string" ? body.password.trim() : "";
+      if (rawPassword && !isPasswordHash(rawPassword) && rawPassword.length < 8) {
+        return { status: 400, body: { error: "Passwords must be at least 8 characters" } };
+      }
       const securePassword = rawPassword ? isPasswordHash(rawPassword) ? rawPassword : hashPassword(rawPassword) : void 0;
       if (!user) {
+        if (!securePassword) {
+          return { status: 400, body: { error: "An initial password of at least 8 characters is required" } };
+        }
         const uniqueId = await generateGuaranteedUniqueId("GOSALA_MANAGER", cleanPhone);
         user = await prisma.user.create({
           data: {
@@ -9548,12 +8710,6 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
         await getOrCreateWallet(user.id);
       } catch {
       }
-      if (body.password) {
-        setUserMeta(user.email, { password: body.password });
-        inMemoryPasswords.set(user.email.toLowerCase(), body.password);
-        inMemoryPasswords.set(user.id, body.password);
-      }
-      const rawGosalas = Array.isArray(body.gosalas) ? body.gosalas : body.gosala ? [body.gosala] : [];
       for (const gNameOrId of rawGosalas) {
         if (!gNameOrId || gNameOrId === "Unassigned") continue;
         const targetGosala = await prisma.gosala.findFirst({
@@ -9574,18 +8730,6 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
           continue;
         }
         if (targetGosala) {
-          if (authUser?.role === "admin") {
-            const adminEmail = (authUser.email || "").toLowerCase();
-            const adminName = (authUser.name || "").toLowerCase();
-            const adminId = authUser.userId || "";
-            const isMyGosala = targetGosala.adminId === adminId || targetGosala.adminEmail && targetGosala.adminEmail.toLowerCase() === adminEmail || targetGosala.adminName && targetGosala.adminName.toLowerCase().includes(adminName);
-            if (!isMyGosala) {
-              return {
-                status: 403,
-                body: { ok: false, error: `Forbidden: You cannot assign managers to ${targetGosala.name} outside your operational portfolio` }
-              };
-            }
-          }
           await prisma.gosalaManagerAssignment.deleteMany({
             where: {
               gosalaId: targetGosala.id,
@@ -9643,6 +8787,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     const cleanId = id.startsWith("MGR-") ? id.replace(/^MGR-/, "") : id;
     const user = await prisma.user.findFirst({
       where: {
+        role: "GOSALA_MANAGER",
         OR: [
           { id },
           { id: cleanId },
@@ -9655,34 +8800,31 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       }
     });
     if (!user) return { status: 404, body: { error: "Manager user not found" } };
+    if (!await canManageCustodian(authUser, user.id)) {
+      return { status: 403, body: { ok: false, error: "This manager is outside your operational portfolio" } };
+    }
+    const targetGosalas = Array.isArray(body.gosalas) ? body.gosalas : body.gosala ? [body.gosala] : [];
+    if (authUser?.role === "admin" && targetGosalas.length) {
+      const portfolio = await gosalasFor(authUser);
+      if (targetGosalas.some((key) => !portfolio.some((g) => g.id === key || g.name === key))) {
+        return { status: 403, body: { ok: false, error: "Choose Gaushalas in your operational portfolio" } };
+      }
+    }
+    const raw = typeof body.password === "string" ? body.password.trim() : "";
+    if (raw && !isPasswordHash(raw) && raw.length < 8) {
+      return { status: 400, body: { error: "Passwords must be at least 8 characters" } };
+    }
     await prisma.user.update({
       where: { id: user.id },
       data: {
         name: body.name || user.name,
         email: body.email || user.email,
         phone: body.phone || user.phone,
-        isActive: body.isActive !== void 0 ? Boolean(body.isActive) : user.isActive
+        isActive: body.isActive !== void 0 ? Boolean(body.isActive) : user.isActive,
+        password: raw ? isPasswordHash(raw) ? raw : hashPassword(raw) : void 0
       }
     });
-    if (body.password) {
-      const raw = typeof body.password === "string" ? body.password.trim() : "";
-      const hashed = raw ? isPasswordHash(raw) ? raw : hashPassword(raw) : void 0;
-      setUserMeta(user.email, { password: raw });
-      setUserMeta(user.id, { password: raw });
-      inMemoryPasswords.set(user.email.toLowerCase(), raw);
-      inMemoryPasswords.set(user.id, raw);
-      try {
-        if (hashed) {
-          await prisma.user.update({
-            where: { id: user.id },
-            data: { password: hashed }
-          });
-        }
-      } catch {
-      }
-    }
     if (body.gosalas !== void 0 || body.gosala !== void 0) {
-      const targetGosalas = Array.isArray(body.gosalas) ? body.gosalas : body.gosala ? [body.gosala] : [];
       await prisma.gosalaManagerAssignment.deleteMany({
         where: { userId: user.id }
       });
@@ -9773,6 +8915,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     const cleanId = id.startsWith("MGR-") ? id.replace(/^MGR-/, "") : id;
     const user = await prisma.user.findFirst({
       where: {
+        role: "GOSALA_MANAGER",
         OR: [
           { id },
           { id: cleanId },
@@ -9795,6 +8938,9 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     });
     if (!user)
       return { status: 404, body: { error: "Manager assignment not found" } };
+    if (!await canManageCustodian(authUser, user.id)) {
+      return { status: 403, body: { ok: false, error: "This manager is outside your operational portfolio" } };
+    }
     const nextActive = !user.isActive;
     await prisma.user.update({
       where: { id: user.id },
@@ -9826,6 +8972,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       const cleanId = id.startsWith("MGR-") ? id.replace(/^MGR-/, "") : id;
       const user = await prisma.user.findFirst({
         where: {
+          role: "GOSALA_MANAGER",
           OR: [
             { id },
             { id: cleanId },
@@ -9837,68 +8984,17 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
           ]
         }
       });
-      if (user) {
-        await prisma.gosalaManagerAssignment.deleteMany({
-          where: { userId: user.id }
-        });
-        try {
-          const allGosalas = await prisma.gosala.findMany({ select: { id: true, name: true, metadata: true } });
-          for (const g of allGosalas) {
-            const meta = getGosalaMeta(g.id, g.name);
-            const matchId = meta.managerId && (meta.managerId === user.id || meta.managerId === cleanId || user.id.includes(meta.managerId));
-            const matchName = meta.managerName && (meta.managerName.toLowerCase() === user.name.toLowerCase() || meta.managerName.toLowerCase().includes(user.name.toLowerCase()));
-            if (matchId || matchName) {
-              saveGosalaMeta(g.id, g.name, {
-                managerId: void 0,
-                managerName: "None (Admin Custody)",
-                isActingManager: true
-              });
-              try {
-                const currentMeta = g.metadata && typeof g.metadata === "object" ? { ...g.metadata } : {};
-                delete currentMeta.managerId;
-                currentMeta.managerName = "None (Admin Custody)";
-                currentMeta.isActingManager = true;
-                await prisma.gosala.update({
-                  where: { id: g.id },
-                  data: { metadata: currentMeta }
-                });
-              } catch {
-              }
-            }
-          }
-        } catch {
-        }
-        try {
-          await prisma.approvalAuditTrail.deleteMany({ where: { actorId: user.id } });
-        } catch {
-        }
-        try {
-          await prisma.temporarySlotHold.deleteMany({ where: { createdBy: user.id } });
-        } catch {
-        }
-        try {
-          await prisma.animalScheduleBlock.deleteMany({ where: { blockedById: user.id } });
-        } catch {
-        }
-        try {
-          await prisma.user.delete({
-            where: { id: user.id }
-          });
-        } catch (delErr) {
-          console.warn("[DELETE /api/managers] Foreign constraint fallback to deactivate:", delErr?.message);
-          await prisma.user.update({
-            where: { id: user.id },
-            data: { isActive: false, role: "CUSTOMER" }
-          });
-        }
+      if (user && !await canManageCustodian(authUser, user.id)) {
+        return { status: 403, body: { ok: false, error: "This manager is outside your operational portfolio" } };
       }
+      if (user) await archiveAccount(user.id);
       return { status: 200, body: { success: true } };
     } catch (err) {
       console.error("[DELETE /api/managers/:id] Error deleting manager:", err?.message);
       return { status: 500, body: { error: err?.message || "Failed to delete manager" } };
     }
   }
-  if (method === "GET" && pathname === "/api/pricing-config") {
+  if (method === "GET" && (pathname === "/api/pricing-config" || pathname === "/api/pricing/config")) {
     try {
       let cfg = await prisma.masterPricingConfig.findFirst();
       if (!cfg) {
@@ -9911,7 +9007,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
             freeKm: 5,
             perKm: 50,
             taxPct: 12,
-            commissionPct: 20,
+            commissionPct: DEFAULT_PLATFORM_BP / 100,
             maxDurationMin: 240,
             bufferMin: 30,
             rounding: "Nearest \u20B910",
@@ -9920,7 +9016,8 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
           }
         });
       }
-      return { status: 200, body: { config: cfg } };
+      const { platformBp } = await getWalletConfig();
+      return { status: 200, body: { config: { ...cfg, commissionPct: platformBp / 100 } } };
     } catch (err) {
       console.warn("[GET /api/pricing-config] DB fallback notice:", err?.message);
       return {
@@ -9934,7 +9031,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
             freeKm: 5,
             perKm: 50,
             taxPct: 12,
-            commissionPct: 20,
+            commissionPct: DEFAULT_PLATFORM_BP / 100,
             maxDurationMin: 240,
             bufferMin: 30,
             rounding: "Nearest \u20B910",
@@ -9952,8 +9049,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     }
   }
   if ((method === "PUT" || method === "PATCH") && (pathname === "/api/pricing-config" || pathname === "/api/pricing/config")) {
-    const callerRole = body.role || body.callerRole;
-    if (callerRole && callerRole.toLowerCase() !== "super_admin" && callerRole !== "SUPER_ADMIN") {
+    if (authUser?.role !== "super_admin") {
       return {
         status: 403,
         body: {
@@ -9962,44 +9058,57 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       };
     }
     const patch = body.patch || body;
-    const callerName = body.updatedByName || body.callerName || "Super Admin";
-    const roleNormalized = (callerRole || "SUPER_ADMIN").toUpperCase();
+    if (patch.rounding !== void 0 && !["Nearest \u20B910", "Nearest \u20B91", "Round up \u20B950"].includes(patch.rounding)) {
+      return { status: 400, body: { error: "Choose a supported distance rounding rule" } };
+    }
+    if (patch.maxRadiusKm !== void 0 && (!Number.isInteger(patch.maxRadiusKm) || patch.maxRadiusKm < 1 || patch.maxRadiusKm > 500)) {
+      return { status: 400, body: { error: "Service radius must be between 1 and 500 km" } };
+    }
     try {
-      const cfg = await prisma.masterPricingConfig.upsert({
-        where: { id: 1 },
-        create: {
-          id: 1,
-          standardMin: Number(patch.standardMin) || 60,
-          extraUnitMin: Number(patch.extraUnitMin) || 30,
-          extraUnitRate: Number(patch.extraUnitRate) || 500,
-          freeKm: Number(patch.freeKm) || 5,
-          perKm: Number(patch.perKm) || 50,
-          taxPct: Number(patch.taxPct) || 12,
-          commissionPct: Number(patch.commissionPct) || 20,
-          maxDurationMin: Number(patch.maxDurationMin) || 240,
-          bufferMin: Number(patch.bufferMin) || 30,
-          rounding: patch.rounding || "Nearest \u20B910",
-          updatedByRole: roleNormalized,
-          updatedByName: callerName
-        },
-        update: {
-          standardMin: patch.standardMin !== void 0 ? Number(patch.standardMin) : void 0,
-          extraUnitMin: patch.extraUnitMin !== void 0 ? Number(patch.extraUnitMin) : void 0,
-          extraUnitRate: patch.extraUnitRate !== void 0 ? Number(patch.extraUnitRate) : void 0,
-          freeKm: patch.freeKm !== void 0 ? Number(patch.freeKm) : void 0,
-          perKm: patch.perKm !== void 0 ? Number(patch.perKm) : void 0,
-          taxPct: patch.taxPct !== void 0 ? Number(patch.taxPct) : void 0,
-          commissionPct: patch.commissionPct !== void 0 ? Number(patch.commissionPct) : void 0,
-          maxDurationMin: patch.maxDurationMin !== void 0 ? Number(patch.maxDurationMin) : void 0,
-          bufferMin: patch.bufferMin !== void 0 ? Number(patch.bufferMin) : void 0,
-          rounding: patch.rounding || void 0,
-          updatedByRole: roleNormalized,
-          updatedByName: callerName
-        }
+      const cfg = await runLedgerTx(async (tx) => {
+        const platformBp = patch.commissionPct === void 0 ? (await getWalletConfig(tx)).platformBp : (await setPlatformBp(Math.round(Number(patch.commissionPct) * 100), authUser, tx)).platformBp;
+        const commissionPct = platformBp / 100;
+        return tx.masterPricingConfig.upsert({
+          where: { id: 1 },
+          create: {
+            id: 1,
+            standardMin: Number(patch.standardMin) || 60,
+            extraUnitMin: Number(patch.extraUnitMin) || 30,
+            extraUnitRate: Number(patch.extraUnitRate) || 500,
+            freeKm: Number(patch.freeKm) || 5,
+            perKm: Number(patch.perKm) || 50,
+            taxPct: Number(patch.taxPct) || 12,
+            commissionPct,
+            maxDurationMin: Number(patch.maxDurationMin) || 240,
+            maxRadiusKm: patch.maxRadiusKm,
+            bufferMin: Number(patch.bufferMin) || 30,
+            rounding: patch.rounding || "Nearest \u20B910",
+            updatedByRole: "SUPER_ADMIN",
+            updatedByName: authUser.name
+          },
+          update: {
+            standardMin: patch.standardMin !== void 0 ? Number(patch.standardMin) : void 0,
+            extraUnitMin: patch.extraUnitMin !== void 0 ? Number(patch.extraUnitMin) : void 0,
+            extraUnitRate: patch.extraUnitRate !== void 0 ? Number(patch.extraUnitRate) : void 0,
+            freeKm: patch.freeKm !== void 0 ? Number(patch.freeKm) : void 0,
+            perKm: patch.perKm !== void 0 ? Number(patch.perKm) : void 0,
+            taxPct: patch.taxPct !== void 0 ? Number(patch.taxPct) : void 0,
+            commissionPct,
+            maxDurationMin: patch.maxDurationMin !== void 0 ? Number(patch.maxDurationMin) : void 0,
+            maxRadiusKm: patch.maxRadiusKm,
+            bufferMin: patch.bufferMin !== void 0 ? Number(patch.bufferMin) : void 0,
+            rounding: patch.rounding || void 0,
+            updatedByRole: "SUPER_ADMIN",
+            updatedByName: authUser.name
+          }
+        });
       });
       updateCachedPricingConfig(cfg);
       return { status: 200, body: { config: cfg } };
     } catch (err) {
+      if (err instanceof LedgerError) {
+        return { status: err.code === "CONFLICT" ? 409 : 400, body: { error: err.message } };
+      }
       console.error("[PUT/PATCH /api/pricing-config] DB error:", err?.message);
       return { status: 500, body: { error: err?.message || "Failed to update pricing config" } };
     }
@@ -10045,62 +9154,14 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       return { status: 200, body: { settlements: [] } };
     }
   }
-  if (method === "POST" && pathname === "/api/settlements/advance") {
-    const gosala = body.gosala;
-    const nextMap = {
-      PENDING: "APPROVED",
-      APPROVED: "PROCESSING",
-      PROCESSING: "PAID",
-      PAID: "PAID",
-      FAILED: "APPROVED"
-    };
-    try {
-      const batch = await prisma.settlementBatch.findFirst({
-        where: { gosalaName: gosala },
-        orderBy: { createdAt: "desc" }
-      });
-      if (batch) {
-        const updated = await prisma.settlementBatch.update({
-          where: { id: batch.id },
-          data: { status: nextMap[batch.status] || "APPROVED" }
-        });
-        return { status: 200, body: { settlement: formatSettlement(updated) } };
-      }
-      return { status: 404, body: { error: "Settlement not found" } };
-    } catch (err) {
-      console.error("[POST /api/settlements/advance] DB error:", err?.message);
-      return { status: 500, body: { error: err?.message || "Failed to advance settlement" } };
-    }
-  }
-  if (method === "POST" && pathname === "/api/settlements/batch-approve") {
-    const batch = body.batch || "SEP-W4";
-    try {
-      await prisma.settlementBatch.updateMany({
-        where: { batch, status: "PENDING" },
-        data: { status: "APPROVED" }
-      });
-      return { status: 200, body: { success: true, batch } };
-    } catch (err) {
-      console.error("[POST /api/settlements/batch-approve] DB error:", err?.message);
-      return { status: 500, body: { error: err?.message || "Failed to batch approve settlements" } };
-    }
+  if (method === "POST" && ["/api/settlements/advance", "/api/settlements/batch-approve"].includes(pathname)) {
+    return { status: 410, body: { error: "Use Treasury approvals to release funds through the wallet ledger" } };
   }
   if (method === "POST" && pathname === "/api/settlements/sweep") {
-    try {
-      const profiles = await resolveRoleProfilesFromDB();
-      const result = await executeAutomatedSweep({
-        targetGosala: body?.gosala,
-        cycleType: body?.cycleType,
-        serverProfiles: profiles
-      });
-      return { status: 200, body: result };
-    } catch (err) {
-      console.error("Payout sweep error:", err);
-      return {
-        status: 500,
-        body: { error: err?.message || "Failed to execute automated payout sweep" }
-      };
-    }
+    return {
+      status: 410,
+      body: { success: false, error: "Legacy payout sweep is disabled. Use wallet-backed settlement approvals." }
+    };
   }
   if (method === "GET" && pathname === "/api/settlements/schedule") {
     try {
@@ -10151,13 +9212,14 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
         include: {
           animals: true,
           managers: {
-            include: { user: true }
+            where: { status: "Active", user: { isActive: true } },
+            include: { user: { select: { id: true, name: true, phone: true, email: true } } }
           }
         },
         orderBy: { createdAt: "asc" }
       });
       const formatted = dbGosalas.map((g) => {
-        const meta = g.metadata && typeof g.metadata === "object" ? { ...g.metadata } : getGosalaMeta(g.id, g.name);
+        const meta = g.metadata && typeof g.metadata === "object" ? sanitizeGosalaMeta(g.metadata) : getGosalaMeta(g.id, g.name);
         const lat = g.latitude !== null && g.latitude !== void 0 ? Number(g.latitude) : meta.lat !== void 0 ? Number(meta.lat) : g.lat !== void 0 ? Number(g.lat) : void 0;
         const lng = g.longitude !== null && g.longitude !== void 0 ? Number(g.longitude) : meta.lng !== void 0 ? Number(meta.lng) : g.lng !== void 0 ? Number(g.lng) : void 0;
         const assignedMgrs = (g.managers || []).map((m) => ({
@@ -10182,6 +9244,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
         return {
           ...meta,
           ...g,
+          metadata: meta,
           id: g.id,
           name: g.name,
           baseCowPrice: g.baseCowPrice ?? meta.baseCowPrice ?? 3500,
@@ -10190,10 +9253,10 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
           baseBuffaloPrice: g.baseBuffaloPrice ?? meta.baseBuffaloPrice ?? 3800,
           basePairPrice: g.basePairPrice ?? meta.basePairPrice ?? 4800,
           partnershipTier: g.partnershipTier ?? meta.partnershipTier ?? "STANDARD",
-          commissionType: g.commissionType ?? meta.commissionType ?? "PERCENTAGE",
+          commissionType: isFixedCommission(g.commissionType ?? meta.commissionType) ? "fixed" : "percentage",
           commissionValue: g.commissionValue !== null && g.commissionValue !== void 0 ? Number(g.commissionValue) : meta.commissionValue !== null && meta.commissionValue !== void 0 ? Number(meta.commissionValue) : meta.customCommissionPct !== null && meta.customCommissionPct !== void 0 ? Number(meta.customCommissionPct) : void 0,
-          customCommissionPct: g.commissionValue !== null && g.commissionValue !== void 0 ? Number(g.commissionValue) : meta.customCommissionPct !== null && meta.customCommissionPct !== void 0 ? Number(meta.customCommissionPct) : void 0,
-          managerSharePct: meta.managerSharePct !== null && meta.managerSharePct !== void 0 ? Number(meta.managerSharePct) : 70,
+          customCommissionFlat: isFixedCommission(g.commissionType ?? meta.commissionType) ? g.commissionValue ?? meta.customCommissionFlat ?? 400 : void 0,
+          customCommissionPct: isFixedCommission(g.commissionType ?? meta.commissionType) ? void 0 : g.commissionValue !== null && g.commissionValue !== void 0 ? Number(g.commissionValue) : meta.customCommissionPct !== null && meta.customCommissionPct !== void 0 ? Number(meta.customCommissionPct) : void 0,
           taxTreatment: g.taxTreatment ?? meta.taxTreatment ?? "STANDARD_GST",
           customTaxPct: g.customTaxPct ?? meta.customTaxPct,
           bufferMinutes: g.bufferMinutes ?? meta.bufferMinutes ?? 30,
@@ -10247,16 +9310,11 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
         scopedGosalas = formatted.filter((g) => {
           const gGovEmail = String(g.governingAdminEmail || g.adminEmail || "").trim().toLowerCase();
           const gAdminId = String(g.adminId || "").trim().toLowerCase();
-          if (gAdminId && userId && gAdminId !== userId) return false;
-          if (gGovEmail && userEmail && gGovEmail !== userEmail) return false;
+          if (gAdminId) return gAdminId === userId;
+          if (gGovEmail) return gGovEmail === userEmail;
           const idMatch = allowedIds.has(g.id);
           const nameMatch = allowedNames.has(String(g.name).trim().toLowerCase());
-          const govEmailMatch = Boolean(userEmail && gGovEmail === userEmail);
-          const adminIdMatch = Boolean(userId && gAdminId === userId);
-          if (!gAdminId && !gGovEmail) {
-            return idMatch || nameMatch;
-          }
-          return adminIdMatch || govEmailMatch;
+          return idMatch || nameMatch;
         });
       } else if (authUser?.role === "super_admin") {
         scopedGosalas = formatted;
@@ -10268,201 +9326,151 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     }
   }
   if (method === "POST" && pathname === "/api/gosalas") {
-    if (!authUser || authUser.role !== "super_admin" && authUser.role !== "admin") {
+    if (!authUser || !["super_admin", "admin"].includes(authUser.role)) {
       return { status: 403, body: { ok: false, error: "Only platform administrators can register new Gaushalas" } };
     }
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const region = typeof body.region === "string" ? body.region.trim() : "";
+    const address = typeof body.address === "string" ? body.address.trim() : "";
+    if (!name || !region || !address) return { status: 400, body: { error: "Name, region, and address are required" } };
+    const newManager = body.newManager?.name ? body.newManager : null;
+    if (newManager && String(newManager.password || "").trim().length < 8) {
+      return { status: 400, body: { error: "A new manager needs a password of at least 8 characters" } };
+    }
+    const requestedAdmin = authUser.role === "super_admin" ? body.adminId || body.governingAdminEmail : null;
+    const portfolio = authUser.role === "admin" ? await gosalasFor(authUser) : null;
     try {
-      const {
-        name,
-        region,
-        address,
-        contactPhone,
-        email,
-        latitude,
-        longitude,
-        lat,
-        lng,
-        ...restMeta
-      } = body;
-      if (!name || !region || !address) {
-        return {
-          status: 400,
-          body: { error: "Name, region, and physical address are required" }
-        };
-      }
-      const finalLat = latitude !== void 0 ? Number(latitude) : lat !== void 0 ? Number(lat) : null;
-      const finalLng = longitude !== void 0 ? Number(longitude) : lng !== void 0 ? Number(lng) : null;
-      let isActing = Boolean(body.actAsManagerMyself) || Boolean(restMeta.isActingManager) || !restMeta.managerId && !restMeta.managerName && !body.newManager;
-      if (body.newManager && body.newManager.name) {
-        isActing = false;
-      }
-      const finalGovRole = restMeta.governingAdminRole || (authUser?.role === "super_admin" ? "super_admin" : "admin");
-      const callerAdminName = restMeta.governingAdminName || authUser?.name || "Operations Admin";
-      const callerAdminEmail = restMeta.governingAdminEmail || authUser?.email || "admin@gomaa.in";
-      const callerAdminId = restMeta.adminId || authUser?.userId || "USER-ADM-101";
-      const created = await prisma.gosala.upsert({
-        where: { name: name.trim() },
-        create: {
-          name: name.trim(),
-          region: region.trim(),
-          address: address.trim(),
-          contactPhone: contactPhone || "+91 98000 00000",
-          contactEmail: email || "trust@gomaa.in",
-          latitude: finalLat,
-          longitude: finalLng,
-          isActive: true,
-          adminId: callerAdminId,
-          adminEmail: callerAdminEmail,
-          adminName: callerAdminName
-        },
-        update: {
-          region: region.trim(),
-          address: address.trim(),
-          contactPhone: contactPhone || void 0,
-          contactEmail: email || void 0,
-          latitude: finalLat,
-          longitude: finalLng,
-          isActive: true,
-          adminId: callerAdminId,
-          adminEmail: callerAdminEmail,
-          adminName: callerAdminName
-        }
-      });
-      let resolvedMgrUser = null;
-      if (body.newManager && body.newManager.name) {
-        try {
-          const nm = body.newManager;
-          const mgrEmail = nm.email?.trim() || `${nm.name.toLowerCase().replace(/[^a-z0-9]/g, ".")}@gomaa.in`;
-          let createdMgr = await prisma.user.findFirst({ where: { email: mgrEmail } });
-          if (!createdMgr) {
-            const rawPw = nm.password || "Mgr@Gomaa2026!";
-            createdMgr = await prisma.user.create({
-              data: {
-                name: nm.name.trim(),
-                phone: nm.phone?.trim() || "+91 98200 00000",
-                email: mgrEmail,
-                role: "GOSALA_MANAGER",
-                password: hashPassword(rawPw),
-                isActive: true
-              }
-            });
-            await getOrCreateWallet(createdMgr.id);
+      const managerUniqueId = newManager ? await generateGuaranteedUniqueId("GOSALA_MANAGER", String(newManager.phone || "")) : void 0;
+      const gosala = await runLedgerTx(async (tx) => {
+        const admin = requestedAdmin && !["USER-SA-001", "USER-SA-SUPERADMIN", authUser.email].includes(requestedAdmin) ? await tx.user.findFirst({
+          where: {
+            isActive: true,
+            role: { in: ["OPERATIONS_ADMIN", "SUPER_ADMIN"] },
+            OR: [{ id: requestedAdmin }, { email: { equals: requestedAdmin, mode: "insensitive" } }]
           }
-          resolvedMgrUser = createdMgr;
-        } catch (err) {
-          console.warn("Could not auto-create manager in POST /api/gosalas:", err);
+        }) : await tx.user.findUnique({ where: { id: authUser.userId } });
+        if (!admin?.isActive || !["OPERATIONS_ADMIN", "SUPER_ADMIN"].includes(admin.role)) {
+          throw new LedgerError("Choose an active governing administrator", "INVALID");
         }
-      }
-      if (!resolvedMgrUser && !isActing && (restMeta.managerId || restMeta.managerName || restMeta.caretaker)) {
-        try {
-          const mgrKey = restMeta.managerId || restMeta.managerName || restMeta.caretaker;
-          const cleanMgrKey = typeof mgrKey === "string" && mgrKey.startsWith("MGR-") ? mgrKey.replace(/^MGR-/, "") : mgrKey;
-          resolvedMgrUser = await prisma.user.findFirst({
-            where: {
-              OR: [
-                { id: mgrKey },
-                { id: cleanMgrKey },
-                { id: { startsWith: cleanMgrKey } },
-                { name: { equals: restMeta.managerName || restMeta.caretaker, mode: "insensitive" } },
-                { email: mgrKey }
-              ]
+        const acting = !newManager && Boolean(body.isActingManager ?? body.actAsManagerMyself ?? !body.managerId);
+        let manager = null;
+        if (newManager) {
+          const email = String(newManager.email || "").trim().toLowerCase();
+          if (!email) throw new LedgerError("A manager email is required", "INVALID");
+          manager = await tx.user.create({
+            data: {
+              email,
+              name: String(newManager.name).trim(),
+              phone: String(newManager.phone || "").trim(),
+              role: "GOSALA_MANAGER",
+              uniqueId: managerUniqueId,
+              password: hashPassword(String(newManager.password).trim())
             }
           });
-        } catch (e) {
-          console.warn("Could not find manager user in POST gosalas:", e);
-        }
-      }
-      if (resolvedMgrUser) {
-        isActing = false;
-      }
-      if (resolvedMgrUser && !isActing) {
-        try {
-          await prisma.gosalaManagerAssignment.deleteMany({
-            where: {
-              gosalaId: created.id,
-              NOT: { userId: resolvedMgrUser.id }
-            }
+        } else if (body.managerId && !acting) {
+          const managerKey = String(body.managerId);
+          const managers = await tx.user.findMany({
+            where: { role: "GOSALA_MANAGER", isActive: true, OR: [
+              { id: managerKey },
+              { uniqueId: managerKey },
+              ...managerKey.startsWith("MGR-") ? [{ id: { startsWith: managerKey.slice(4) } }] : []
+            ] },
+            include: { managerAssignments: true },
+            take: 2
           });
-          await prisma.gosalaManagerAssignment.upsert({
-            where: {
-              userId_gosalaId: {
-                userId: resolvedMgrUser.id,
-                gosalaId: created.id
-              }
-            },
-            create: {
-              userId: resolvedMgrUser.id,
-              gosalaId: created.id,
-              region: created.region,
-              status: "Active"
-            },
-            update: {
-              status: "Active"
-            }
-          });
-        } catch (e) {
-          console.warn("Could not sync manager assignment in POST gosalas:", e);
+          if (managers.length !== 1) throw new LedgerError("Choose one active manager by ID", "INVALID");
+          if (portfolio && managers[0].managerAssignments.some((row) => !portfolio.some((g) => g.id === row.gosalaId))) {
+            throw new LedgerError("The manager is assigned outside your portfolio", "CONFLICT");
+          }
+          manager = managers[0];
         }
-      }
-      const finalMgrName = isActing ? `${callerAdminName} (Acting Manager)` : resolvedMgrUser?.name || restMeta.managerName || "None (Admin Acting)";
-      const finalMgrId = isActing ? callerAdminId : resolvedMgrUser?.id || restMeta.managerId || "";
-      const finalCaretaker = isActing ? `${callerAdminName} (Acting Custodian)` : restMeta.caretaker || resolvedMgrUser?.name || "Dedicated Gosevak Caretaker";
-      saveGosalaMeta(created.id, created.name, {
-        ...restMeta,
-        lat: finalLat !== null ? finalLat : void 0,
-        lng: finalLng !== null ? finalLng : void 0,
-        governingAdminRole: finalGovRole,
-        governingAdminName: callerAdminName,
-        governingAdminEmail: callerAdminEmail,
-        adminName: callerAdminName,
-        adminId: callerAdminId,
-        isActingManager: isActing,
-        managerName: finalMgrName,
-        managerId: finalMgrId,
-        caretaker: finalCaretaker
+        const metadata = {
+          ...sanitizeGosalaMeta(body),
+          adminId: admin.id,
+          adminName: admin.name,
+          governingAdminName: admin.name,
+          governingAdminEmail: admin.email,
+          governingAdminRole: admin.role === "SUPER_ADMIN" ? "super_admin" : "admin",
+          isActingManager: acting,
+          actAsManagerMyself: acting,
+          managerId: acting ? admin.id : manager?.id ?? "",
+          managerName: acting ? `${admin.name} (Acting Manager)` : manager?.name ?? ""
+        };
+        const created = await tx.gosala.create({
+          data: {
+            name,
+            region,
+            address,
+            contactPhone: typeof body.contactPhone === "string" ? body.contactPhone : "",
+            contactEmail: typeof body.email === "string" ? body.email : typeof body.contactEmail === "string" ? body.contactEmail : "",
+            latitude: body.latitude ?? body.lat ?? null,
+            longitude: body.longitude ?? body.lng ?? null,
+            adminId: admin.id,
+            adminEmail: admin.email,
+            adminName: admin.name,
+            metadata
+          }
+        });
+        if (manager) {
+          await tx.gosalaManagerAssignment.create({ data: { gosalaId: created.id, userId: manager.id, region } });
+        }
+        return { ...metadata, ...created, lat: created.latitude, lng: created.longitude };
       });
-      const fullMeta = getGosalaMeta(created.id, created.name);
-      const mergedCreated = {
-        ...created,
-        ...fullMeta,
-        id: created.id,
-        name: created.name,
-        region: created.region,
-        address: created.address,
-        contactPhone: created.contactPhone,
-        contactEmail: created.contactEmail,
-        lat: finalLat !== null ? finalLat : fullMeta.lat,
-        lng: finalLng !== null ? finalLng : fullMeta.lng,
-        latitude: finalLat,
-        longitude: finalLng
-      };
-      wsHub.broadcastToChannel("channel:gosalas", "GOSALA_REGISTERED", {
-        gosala: mergedCreated,
-        timestamp: (/* @__PURE__ */ new Date()).toISOString()
-      });
-      return { status: 201, body: { ok: true, gosala: mergedCreated } };
+      wsHub.broadcastToChannel("channel:gosalas", "GOSALA_REGISTERED", { gosalaId: gosala.id });
+      return { status: 201, body: { ok: true, gosala } };
     } catch (err) {
-      console.error("Error creating/updating gosala in DB:", err);
-      return { status: 500, body: { error: err.message || "Failed to persist Gaushala" } };
+      if (err?.code === "P2002") return { status: 409, body: { error: "This Gaushala name or manager email is already registered" } };
+      if (err instanceof LedgerError) return { status: err.code === "CONFLICT" ? 409 : 400, body: { error: err.message } };
+      console.error("[gosalas] Registration failed", err);
+      return { status: 503, body: { error: "Gaushala registration could not be saved" } };
     }
   }
   const putGosalaMatch = pathname.match(/^\/api\/gosalas\/([^/]+)$/);
   if (method === "PUT" && putGosalaMatch) {
+    if (!authUser || !["super_admin", "admin", "manager"].includes(authUser.role)) {
+      return { status: 403, body: { ok: false, error: "Insufficient privileges to modify sanctuary records" } };
+    }
     const rawId = putGosalaMatch[1];
     const decodedId = decodeURIComponent(rawId);
+    if (body.items !== void 0 && (!Array.isArray(body.items) || body.items.length > 100 || body.items.some((item) => !item || typeof item.id !== "string" || !item.id.trim() || typeof item.name !== "string" || !item.name.trim() || !Number.isInteger(item.price) || item.price < 0 || !Number.isInteger(item.maxQty) || item.maxQty < 1 || item.maxQty > 100 || typeof item.inStock !== "boolean") || new Set(body.items.map((item) => item.id)).size !== body.items.length)) {
+      return { status: 400, body: { error: "Each offering needs a unique ID, name, price, stock setting and quantity limit" } };
+    }
+    if (authUser.role !== "super_admin") {
+      for (const key of [
+        "commissionType",
+        "commissionValue",
+        "customCommissionPct",
+        "customCommissionFlat",
+        "managerSharePct",
+        "partnershipTier",
+        "taxTreatment",
+        "customTaxPct",
+        "partnershipNotes",
+        "baseCowPrice",
+        "baseBullPrice",
+        "baseCalfPrice",
+        "baseBuffaloPrice",
+        "basePairPrice",
+        "discountPct"
+      ]) {
+        delete body[key];
+      }
+    }
+    if (authUser.role === "manager") {
+      for (const key of ["managerId", "managerName", "actAsManagerMyself", "isActingManager", "newManager"]) {
+        delete body[key];
+      }
+    }
+    if (body.newManager?.name && String(body.newManager.password || "").trim().length < 8) {
+      return { status: 400, body: { error: "A new manager needs an initial password of at least 8 characters" } };
+    }
     try {
       let existing = await prisma.gosala.findFirst({
         where: {
-          OR: [
-            { id: rawId },
-            { id: decodedId },
-            { name: decodedId },
-            { name: { equals: decodedId, mode: "insensitive" } },
-            ...body?.name ? [{ name: String(body.name).trim() }, { name: { equals: String(body.name).trim(), mode: "insensitive" } }] : []
-          ]
+          OR: [{ id: rawId }, { id: decodedId }, { name: { equals: decodedId, mode: "insensitive" } }]
         }
       });
-      if (!existing && body?.name) {
+      if (!existing && body?.name && authUser.role === "super_admin") {
         existing = await prisma.gosala.create({
           data: {
             name: String(body.name).trim(),
@@ -10477,10 +9485,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       if (!existing) {
         return { status: 404, body: { error: "Gaushala not found" } };
       }
-      const currentMeta = existing.metadata && typeof existing.metadata === "object" ? { ...existing.metadata } : getGosalaMeta(existing.id, existing.name);
-      if (!authUser || authUser.role !== "super_admin" && authUser.role !== "admin" && authUser.role !== "manager") {
-        return { status: 403, body: { ok: false, error: "Insufficient privileges to modify sanctuary records" } };
-      }
+      const currentMeta = existing.metadata && typeof existing.metadata === "object" ? sanitizeGosalaMeta(existing.metadata) : getGosalaMeta(existing.id, existing.name);
       if (authUser.role === "admin") {
         const allowedIds = new Set(authUser.gosalaIds || []);
         const allowedNames = new Set((authUser.gosalaNames || []).map((n) => n.trim().toLowerCase()));
@@ -10489,7 +9494,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
         const existingName = (existing.name || "").trim().toLowerCase();
         const existingAdminEmail = (existing.adminEmail || "").trim().toLowerCase();
         const existingAdminId = (existing.adminId || "").trim().toLowerCase();
-        const isOwner = allowedIds.has(existing.id) || allowedNames.has(existingName) || Boolean(userEmail) && existingAdminEmail === userEmail || Boolean(userId) && existingAdminId === userId;
+        const isOwner = existingAdminId ? existingAdminId === userId : existingAdminEmail ? existingAdminEmail === userEmail : allowedIds.has(existing.id) || allowedNames.has(existingName);
         if (!isOwner) {
           return { status: 403, body: { ok: false, error: "Cross-tenant violation: Gaushala outside your operational portfolio" } };
         }
@@ -10513,6 +9518,28 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
           return { status: 403, body: { ok: false, error: "Gaushala outside your custodian assignment" } };
         }
       }
+      const commissionType = body.commissionType === void 0 ? existing.commissionType : String(body.commissionType).toLowerCase();
+      const fixedCommission = isFixedCommission(commissionType);
+      const commissionInput = body.commissionValue ?? body.customCommissionPct ?? body.customCommissionFlat;
+      const parsedCommValue = commissionInput === void 0 ? void 0 : Number(commissionInput);
+      if (parsedCommValue !== void 0 && (!Number.isFinite(parsedCommValue) || parsedCommValue < 0 || (fixedCommission ? !Number.isSafeInteger(parsedCommValue) || parsedCommValue > 2147483647 : parsedCommValue > 100))) {
+        return { status: 400, body: { error: fixedCommission ? "Enter a nonnegative whole-rupee commission" : "Commission percentage must be between 0% and 100%" } };
+      }
+      if (body.commissionType !== void 0 && !["percentage", "fixed", "fixed_per_booking", "hybrid"].includes(commissionType)) {
+        return { status: 400, body: { error: "Invalid commission type" } };
+      }
+      if (parsedCommValue !== void 0 || body.commissionType !== void 0) {
+        const policy = await getManagerBpFor(existing.id);
+        try {
+          await validateManagerBp(policy.managerBp, {
+            commissionType: fixedCommission ? "fixed" : "percentage",
+            commissionValue: parsedCommValue ?? existing.commissionValue
+          });
+        } catch (err) {
+          if (err instanceof LedgerError) return { status: 400, body: { error: err.message } };
+          throw err;
+        }
+      }
       const {
         name,
         region,
@@ -10530,17 +9557,17 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       const finalLng = longitude !== void 0 ? Number(longitude) : lng !== void 0 ? Number(lng) : void 0;
       const isSuper = authUser?.role === "super_admin";
       let effectiveAdminName = existing.adminName || currentMeta.governingAdminName || "Operations Admin";
-      let effectiveAdminEmail = existing.adminEmail || currentMeta.governingAdminEmail || "admin@gomaa.in";
+      let effectiveAdminEmail = existing.adminEmail || currentMeta.governingAdminEmail || "";
       let effectiveAdminRole = currentMeta.governingAdminRole || "admin";
-      let effectiveAdminId = existing.adminId || currentMeta.adminId || "USER-ADM-101";
+      let effectiveAdminId = existing.adminId || currentMeta.adminId || "";
       if (isSuper) {
         const reqAdminId = body.adminId || restMeta.adminId;
         const reqAdminEmail = body.adminEmail || restMeta.adminEmail || body.governingAdminEmail || restMeta.governingAdminEmail;
         const reqAdminName = body.adminName || restMeta.adminName || body.governingAdminName || restMeta.governingAdminName;
         if (reqAdminId === "USER-SA-001" || reqAdminId === "USER-SA-SUPERADMIN" || reqAdminEmail === "superadmin@gomaa.in") {
-          effectiveAdminId = "USER-SA-001";
-          effectiveAdminEmail = "superadmin@gomaa.in";
-          effectiveAdminName = "Super Admin";
+          effectiveAdminId = authUser.userId;
+          effectiveAdminEmail = authUser.email;
+          effectiveAdminName = authUser.name;
           effectiveAdminRole = "super_admin";
         } else if (reqAdminId || reqAdminEmail) {
           const targetUser = await prisma.user.findFirst({
@@ -10565,7 +9592,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       }
       const metaPatch = {
         ...currentMeta,
-        ...restMeta,
+        ...sanitizeGosalaMeta(restMeta),
         ...finalLat !== void 0 ? { lat: finalLat } : {},
         ...finalLng !== void 0 ? { lng: finalLng } : {},
         governingAdminName: effectiveAdminName,
@@ -10598,7 +9625,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
             const mgrEmail = nm.email?.trim() || `${nm.name.toLowerCase().replace(/[^a-z0-9]/g, ".")}@gomaa.in`;
             mgrUser = await prisma.user.findFirst({ where: { email: mgrEmail } });
             if (!mgrUser) {
-              const rawPw = nm.password || "Mgr@Gomaa2026!";
+              const rawPw = String(nm.password).trim();
               mgrUser = await prisma.user.create({
                 data: {
                   name: nm.name.trim(),
@@ -10612,7 +9639,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
               await getOrCreateWallet(mgrUser.id);
             }
           }
-          if (!mgrUser && (restMeta.managerId || restMeta.managerName || restMeta.caretaker)) {
+          if (!mgrUser && authUser.role !== "manager" && (restMeta.managerId || restMeta.managerName || restMeta.caretaker)) {
             const mgrKey = restMeta.managerId || restMeta.managerName || restMeta.caretaker;
             const cleanMgrKey = typeof mgrKey === "string" && mgrKey.startsWith("MGR-") ? mgrKey.replace(/^MGR-/, "") : mgrKey;
             mgrUser = await prisma.user.findFirst({
@@ -10633,7 +9660,7 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
             if (!metaPatch.caretaker || metaPatch.caretaker.includes("Acting")) {
               metaPatch.caretaker = mgrUser.name;
             }
-            if (body.exclusiveManager) {
+            if (body.exclusiveManager && isSuper) {
               await prisma.gosalaManagerAssignment.deleteMany({
                 where: {
                   userId: mgrUser.id,
@@ -10669,120 +9696,60 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
           console.warn("Could not sync manager assignment in PUT gosalas:", e);
         }
       }
-      const parsedCommValue = body.commissionValue !== void 0 ? Number(body.commissionValue) : body.customCommissionPct !== void 0 ? Number(body.customCommissionPct) : body.customCommissionFlat !== void 0 ? Number(body.customCommissionFlat) : void 0;
-      const updated = await prisma.gosala.update({
-        where: { id: existing.id },
-        data: {
-          name: name ? name.trim() : void 0,
-          region: region ? region.trim() : void 0,
-          address: address ? address.trim() : void 0,
-          contactPhone: contactPhone || void 0,
-          contactEmail: email || contactEmail || void 0,
-          latitude: finalLat,
-          longitude: finalLng,
-          // Persist Sanctuary Category Base Rates to dedicated PostgreSQL columns
-          baseCowPrice: body.baseCowPrice !== void 0 ? Number(body.baseCowPrice) : void 0,
-          baseBullPrice: body.baseBullPrice !== void 0 ? Number(body.baseBullPrice) : void 0,
-          baseCalfPrice: body.baseCalfPrice !== void 0 ? Number(body.baseCalfPrice) : void 0,
-          baseBuffaloPrice: body.baseBuffaloPrice !== void 0 ? Number(body.baseBuffaloPrice) : void 0,
-          basePairPrice: body.basePairPrice !== void 0 ? Number(body.basePairPrice) : void 0,
-          // Persist Sanctuary Economics, Commission & Tax Settings
-          partnershipTier: body.partnershipTier !== void 0 ? String(body.partnershipTier) : void 0,
-          commissionType: body.commissionType !== void 0 ? String(body.commissionType) : void 0,
-          commissionValue: parsedCommValue,
-          taxTreatment: body.taxTreatment !== void 0 ? String(body.taxTreatment) : void 0,
-          customTaxPct: body.customTaxPct !== void 0 ? Number(body.customTaxPct) : void 0,
-          bufferMinutes: body.bufferMinutes !== void 0 ? Number(body.bufferMinutes) : void 0,
-          partnershipNotes: body.partnershipNotes !== void 0 ? String(body.partnershipNotes) : void 0,
-          metadata: metaPatch,
-          // ATOMICALLY PERSIST TO POSTGRESQL!
-          adminId: effectiveAdminId,
-          adminEmail: effectiveAdminEmail,
-          adminName: effectiveAdminName
+      const updated = await runLedgerTx(async (tx) => {
+        const row = await tx.gosala.update({
+          where: { id: existing.id },
+          data: {
+            name: name ? name.trim() : void 0,
+            region: region ? region.trim() : void 0,
+            address: address ? address.trim() : void 0,
+            contactPhone: contactPhone || void 0,
+            contactEmail: email || contactEmail || void 0,
+            latitude: finalLat,
+            longitude: finalLng,
+            // Persist Sanctuary Category Base Rates to dedicated PostgreSQL columns
+            baseCowPrice: body.baseCowPrice !== void 0 ? Number(body.baseCowPrice) : void 0,
+            baseBullPrice: body.baseBullPrice !== void 0 ? Number(body.baseBullPrice) : void 0,
+            baseCalfPrice: body.baseCalfPrice !== void 0 ? Number(body.baseCalfPrice) : void 0,
+            baseBuffaloPrice: body.baseBuffaloPrice !== void 0 ? Number(body.baseBuffaloPrice) : void 0,
+            basePairPrice: body.basePairPrice !== void 0 ? Number(body.basePairPrice) : void 0,
+            // Persist Sanctuary Economics, Commission & Tax Settings
+            partnershipTier: body.partnershipTier !== void 0 ? String(body.partnershipTier) : void 0,
+            commissionType: body.commissionType !== void 0 ? fixedCommission ? "FIXED_PER_BOOKING" : "PERCENTAGE" : void 0,
+            commissionValue: parsedCommValue,
+            taxTreatment: body.taxTreatment !== void 0 ? String(body.taxTreatment) : void 0,
+            customTaxPct: body.customTaxPct !== void 0 ? Number(body.customTaxPct) : void 0,
+            bufferMinutes: body.bufferMinutes !== void 0 ? Number(body.bufferMinutes) : void 0,
+            partnershipNotes: body.partnershipNotes !== void 0 ? String(body.partnershipNotes) : void 0,
+            metadata: metaPatch,
+            // ATOMICALLY PERSIST TO POSTGRESQL!
+            adminId: effectiveAdminId,
+            adminEmail: effectiveAdminEmail,
+            adminName: effectiveAdminName
+          }
+        });
+        const categoryRates = [
+          ["COW", body.baseCowPrice],
+          ["CALF", body.baseCalfPrice],
+          ["BULL", body.baseBullPrice],
+          ["BUFFALO", body.baseBuffaloPrice],
+          ["COW_AND_CALF", body.basePairPrice]
+        ];
+        for (const [type, value] of categoryRates) {
+          if (value !== void 0) {
+            const price = Number(value);
+            if (!Number.isInteger(price) || price < 1) throw new LedgerError("Animal prices must be positive whole rupees", "INVALID");
+            await tx.animal.updateMany({ where: { gosalaId: row.id, type }, data: { price } });
+          }
         }
+        if (row.name !== existing.name) {
+          await tx.booking.updateMany({
+            where: { gosalaId: row.id, status: { notIn: ["COMPLETED", "CANCELLED", "REJECTED"] } },
+            data: { gosalaName: row.name }
+          });
+        }
+        return row;
       });
-      try {
-        if (body.baseCowPrice !== void 0 && Number(body.baseCowPrice) > 0) {
-          await prisma.animal.updateMany({
-            where: { gosalaId: existing.id, type: "COW" },
-            data: { price: Number(body.baseCowPrice) }
-          });
-        }
-        if (body.baseCalfPrice !== void 0 && Number(body.baseCalfPrice) > 0) {
-          await prisma.animal.updateMany({
-            where: { gosalaId: existing.id, type: "CALF" },
-            data: { price: Number(body.baseCalfPrice) }
-          });
-        }
-        if (body.baseBullPrice !== void 0 && Number(body.baseBullPrice) > 0) {
-          await prisma.animal.updateMany({
-            where: { gosalaId: existing.id, type: "BULL" },
-            data: { price: Number(body.baseBullPrice) }
-          });
-        }
-        if (body.baseBuffaloPrice !== void 0 && Number(body.baseBuffaloPrice) > 0) {
-          await prisma.animal.updateMany({
-            where: { gosalaId: existing.id, type: "BUFFALO" },
-            data: { price: Number(body.baseBuffaloPrice) }
-          });
-        }
-        if (body.basePairPrice !== void 0 && Number(body.basePairPrice) > 0) {
-          await prisma.animal.updateMany({
-            where: { gosalaId: existing.id, type: "COW_AND_CALF" },
-            data: { price: Number(body.basePairPrice) }
-          });
-        }
-      } catch (syncErr) {
-        console.warn("[PUT /api/gosalas/:id] Animal price sync notice:", syncErr);
-      }
-      if (name && name.trim() !== existing.name) {
-        const newName = name.trim();
-        try {
-          await prisma.animal.updateMany({
-            where: { gosalaId: existing.id },
-            data: { gosala: newName }
-          });
-        } catch {
-        }
-        try {
-          await prisma.booking.updateMany({
-            where: {
-              OR: [
-                { gosalaId: existing.id },
-                { gosala: existing.name }
-              ]
-            },
-            data: {
-              gosala: newName,
-              gosalaName: newName
-            }
-          });
-        } catch {
-        }
-      }
-      if (parsedCommValue !== void 0) {
-        metaPatch.customCommissionPct = parsedCommValue;
-        metaPatch.commissionValue = parsedCommValue;
-      }
-      if (body.managerSharePct !== void 0) {
-        metaPatch.managerSharePct = Number(body.managerSharePct);
-      }
-      if (parsedCommValue !== void 0 || body.managerSharePct !== void 0) {
-        try {
-          const platformBp = Math.round((parsedCommValue ?? 20) * 100);
-          const gaushalaShareBp = Math.max(0, 1e4 - platformBp);
-          const managerRatio = Number(body.managerSharePct ?? metaPatch.managerSharePct ?? 70) / 100;
-          const managerBp = Math.round(gaushalaShareBp * managerRatio);
-          await prisma.splitPolicy.upsert({
-            where: { policyKey: existing.id },
-            update: { managerBp, approvedById: authUser?.userId || "USER-SA-001" },
-            create: { policyKey: existing.id, gosalaId: existing.id, managerBp, approvedById: authUser?.userId || "USER-SA-001" }
-          });
-        } catch (spErr) {
-          console.warn("[PUT /api/gosalas/:id] SplitPolicy sync notice:", spErr);
-        }
-      }
-      saveGosalaMeta(updated.id, updated.name, metaPatch);
       const mergedUpdated = {
         ...updated,
         ...metaPatch,
@@ -10796,14 +9763,17 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
         lng: updated.longitude !== null && updated.longitude !== void 0 ? Number(updated.longitude) : metaPatch.lng,
         latitude: updated.latitude,
         longitude: updated.longitude,
-        customCommissionPct: parsedCommValue !== void 0 ? parsedCommValue : metaPatch.customCommissionPct,
+        commissionType: fixedCommission ? "fixed" : "percentage",
+        customCommissionPct: fixedCommission ? void 0 : updated.commissionValue ?? void 0,
+        customCommissionFlat: fixedCommission ? updated.commissionValue ?? 400 : void 0,
         commissionValue: parsedCommValue !== void 0 ? parsedCommValue : updated.commissionValue !== null ? Number(updated.commissionValue) : void 0,
-        managerSharePct: Number(body.managerSharePct ?? metaPatch.managerSharePct ?? 70),
         items: Array.isArray(metaPatch.items) ? metaPatch.items : void 0
       };
       return { status: 200, body: { ok: true, gosala: mergedUpdated } };
     } catch (err) {
-      return { status: 500, body: { error: err.message || "Failed to update Gaushala" } };
+      if (err instanceof LedgerError) return { status: 400, body: { error: err.message } };
+      if (err?.code === "P2002") return { status: 409, body: { error: "That Gaushala name is already registered" } };
+      return { status: 503, body: { error: "Failed to update Gaushala" } };
     }
   }
   const patchGosalaAdminMatch = pathname.match(/^\/api\/gosalas\/([^/]+)\/admin$/);
@@ -10893,6 +9863,9 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
     }
   }
   if (method === "DELETE" && putGosalaMatch) {
+    if (!authUser || authUser.role !== "super_admin") {
+      return { status: 403, body: { ok: false, error: "Only Super Admin Captain can decommission a Gaushala sanctuary" } };
+    }
     const id = putGosalaMatch[1];
     try {
       const existing = await prisma.gosala.findFirst({
@@ -10901,633 +9874,335 @@ async function handleApiRequest(method, rawUrl, rawBody, headers) {
       if (!existing) {
         return { status: 404, body: { error: "Gaushala not found" } };
       }
-      if (!authUser || authUser.role !== "super_admin") {
-        return { status: 403, body: { ok: false, error: "Only Super Admin Captain can decommission a Gaushala sanctuary" } };
-      }
-      try {
-        await prisma.gosalaManagerAssignment.deleteMany({
-          where: { gosalaId: existing.id }
-        });
-      } catch {
-      }
-      try {
-        await prisma.animal.deleteMany({
-          where: { gosalaId: existing.id }
-        });
-      } catch {
-      }
-      deleteGosalaMeta(existing.id, existing.name);
       await prisma.gosala.delete({
         where: { id: existing.id }
       });
+      deleteGosalaMeta(existing.id, existing.name);
       return { status: 200, body: { ok: true, deleted: existing.id } };
     } catch (err) {
-      return { status: 500, body: { error: err.message || "Failed to delete Gaushala" } };
+      if (err?.code === "P2003") {
+        return { status: 409, body: { error: "Gaushala has booking history and cannot be deleted" } };
+      }
+      return { status: 500, body: { error: "Failed to delete Gaushala" } };
     }
   }
-  if (method === "GET" && pathname === "/api/animals") {
+  const herdMatch = pathname.match(/^\/api\/animals(?:\/([^/]+)(?:\/(status|verify))?)?$/);
+  if (herdMatch) {
+    const [, rawKey, operation] = herdMatch;
+    const staff = authUser && ["super_admin", "admin", "manager"].includes(authUser.role);
+    if (method !== "GET" && !staff) return { status: 403, body: { error: "Herd changes require a staff account" } };
+    const portfolio = staff && authUser.role !== "super_admin" ? await gosalasFor(authUser) : null;
+    const scope = portfolio ? { gosalaId: { in: portfolio.map((g) => g.id) } } : {};
     try {
-      const dbAnimals = await prisma.animal.findMany({
-        where: { isActive: true },
-        include: { gosala: true },
-        orderBy: { createdAt: "asc" }
-      });
-      const allMeta = getAllAnimalMeta();
-      const mappedFromDb = dbAnimals.map((a) => {
-        const meta = getAnimalMeta(a.name) || {};
-        return {
-          name: a.name,
-          tagId: meta.tagId || "IN-MH-12-8491",
-          type: meta.type || (a.type === "COW" ? "Cow" : a.type === "BULL" ? "Bull" : a.type === "BUFFALO" ? "Buffalo" : a.type === "COW_AND_CALF" ? "Cow & Calf" : "Calf"),
-          breed: meta.breed || a.breed || "Indigenous Gir",
-          gosala: a.gosala?.name || meta.gosala || "Surya",
-          gosalaId: a.gosala?.id,
-          age: meta.age || (a.ageYears ? `${a.ageYears} Years` : "5 Years"),
-          ageYears: a.ageYears || meta.ageYears || 5,
-          weight: meta.weight || "420 kg",
-          height: meta.height || "142 cm",
-          category: meta.category || "Ceremonial \xB7 Puja & Griha Pravesh",
-          price: a.price || meta.price || 3500,
-          status: a.healthStatus === "HEALTHY" ? meta.status || "Available" : meta.status || "Resting Buffer",
-          todayBookings: 0,
-          maxDailyTrips: meta.maxDailyTrips ?? 2,
-          maxRadiusKm: meta.maxRadiusKm ?? 20,
-          cooldownMinutes: meta.cooldownMinutes ?? 90,
-          assignedHandler: meta.assignedHandler || "Gaushala Gosevak",
-          lactationStatus: meta.lactationStatus || "Pregnant / Gestating (Month 5)",
-          temperament: meta.temperament || "Extremely Gentle with Children & Elders",
-          sacredMarks: meta.sacredMarks || "Devi Tilak on Forehead",
-          diet: meta.diet || "Fresh Napier grass + dry roughage",
-          healthNotes: meta.healthNotes || "Vitals normal, alert demeanor, clear hooves",
-          photo: meta.photo || meta.photos && meta.photos[0] || "https://images.unsplash.com/photo-1546722228-7baeca4bd0b3?w=600&h=400&fit=crop&auto=format",
-          photos: meta.photos && meta.photos.length > 0 ? meta.photos : [meta.photo || "https://images.unsplash.com/photo-1546722228-7baeca4bd0b3?w=600&h=400&fit=crop&auto=format"],
-          vetInfo: meta.vetInfo,
-          dietInfo: meta.dietInfo,
-          customDetails: meta.customDetails || []
-        };
-      });
-      const dbNames = new Set(mappedFromDb.map((a) => a.name.toLowerCase()));
-      const mapped = [...mappedFromDb];
-      for (const [key, meta] of Object.entries(allMeta)) {
-        if (meta.name && !dbNames.has(meta.name.toLowerCase())) {
-          mapped.push({
-            name: meta.name,
-            tagId: meta.tagId || "IN-MH-12-8491",
-            type: meta.type || "Cow",
-            breed: meta.breed || "Indigenous Gir",
-            gosala: meta.gosala || "Surya",
-            gosalaId: void 0,
-            age: meta.age || "5 Years",
-            ageYears: meta.ageYears || 5,
-            weight: meta.weight || "420 kg",
-            height: meta.height || "142 cm",
-            category: meta.category || "Ceremonial \xB7 Puja & Griha Pravesh",
-            price: meta.price || 3500,
-            status: meta.status || "Available",
-            todayBookings: 0,
-            maxDailyTrips: meta.maxDailyTrips ?? 2,
-            maxRadiusKm: meta.maxRadiusKm ?? 20,
-            cooldownMinutes: meta.cooldownMinutes ?? 90,
-            assignedHandler: meta.assignedHandler || "Gaushala Gosevak",
-            lactationStatus: meta.lactationStatus || "Pregnant / Gestating (Month 5)",
-            temperament: meta.temperament || "Extremely Gentle",
-            sacredMarks: meta.sacredMarks || "",
-            diet: meta.diet || "Fresh fodder",
-            healthNotes: meta.healthNotes || "Healthy, active",
-            photo: meta.photo || meta.photos && meta.photos[0] || "https://images.unsplash.com/photo-1546722228-7baeca4bd0b3?w=600&h=400&fit=crop&auto=format",
-            photos: meta.photos && meta.photos.length > 0 ? meta.photos : [meta.photo || "https://images.unsplash.com/photo-1546722228-7baeca4bd0b3?w=600&h=400&fit=crop&auto=format"],
-            vetInfo: meta.vetInfo,
-            dietInfo: meta.dietInfo,
-            customDetails: meta.customDetails || []
-          });
-        }
-      }
-      serverAnimals.clear();
-      for (const item of mapped) {
-        serverAnimals.set(item.name, item);
-      }
-      let finalAnimals = mapped;
-      if (authUser?.role === "manager") {
-        const assignments = await prisma.gosalaManagerAssignment.findMany({
-          where: { userId: authUser.userId, status: "Active" },
-          include: { gosala: true }
-        });
-        const dbNames2 = assignments.map((a) => a.gosala?.name?.toLowerCase().trim()).filter(Boolean);
-        const allowedGosalas = Array.from(/* @__PURE__ */ new Set([...dbNames2, ...(authUser.gosalaNames || []).map((s) => s.toLowerCase().trim())]));
-        if (allowedGosalas.length === 0) {
-          finalAnimals = [];
-        } else {
-          finalAnimals = finalAnimals.filter((a) => {
-            const gName = (a.gosala || "").toLowerCase().trim();
-            return allowedGosalas.includes(gName);
-          });
-        }
-      } else if (authUser?.role === "admin") {
-        const adminEmail = (authUser.email || "").toLowerCase().trim();
-        const adminId = authUser.userId || "";
-        const allGosalas = await prisma.gosala.findMany({ where: { isActive: true } });
-        const myGosalaNames = allGosalas.filter((g) => {
-          const meta = g.metadata && typeof g.metadata === "object" ? g.metadata : getGosalaMeta(g.id, g.name);
-          const gEmail = (g.adminEmail || meta.governingAdminEmail || meta.adminEmail || "").toLowerCase().trim();
-          const gAdminId = g.adminId || meta.adminId;
-          if (gAdminId && adminId && gAdminId !== adminId) return false;
-          if (gEmail && adminEmail && gEmail !== adminEmail) return false;
-          return Boolean(adminId && gAdminId === adminId || adminEmail && gEmail === adminEmail);
-        }).map((g) => g.name.toLowerCase().trim());
-        if (myGosalaNames.length === 0) {
-          finalAnimals = [];
-        } else {
-          finalAnimals = finalAnimals.filter((a) => {
-            const gName = (a.gosala || "").toLowerCase().trim();
-            return myGosalaNames.includes(gName);
-          });
-        }
-      } else if (authUser?.role === "super_admin") {
-        const filterGosala = query.get("gosala") || query.get("shelter");
-        if (filterGosala && filterGosala !== "All" && filterGosala !== "ALL") {
-          finalAnimals = finalAnimals.filter(
-            (a) => (a.gosala || "").toLowerCase() === filterGosala.toLowerCase()
-          );
-        }
-      }
-      return { status: 200, body: { ok: true, animals: finalAnimals } };
-    } catch (err) {
-      console.warn("Error retrieving animals:", err?.message);
-      return { status: 200, body: { ok: true, animals: [] } };
-    }
-  }
-  if (method === "POST" && pathname === "/api/animals") {
-    try {
-      const rawData = body.animal || body;
-      if (!rawData.name) {
-        return { status: 400, body: { error: "Animal name is required" } };
-      }
-      const isSuperAdmin = authUser?.role === "super_admin";
-      const approvalStatus = isSuperAdmin ? "APPROVED" : "PENDING_SUPER_ADMIN";
-      const status = isSuperAdmin ? rawData.status || "Available" : "Under Audit";
-      const animalData = {
-        ...rawData,
-        approvalStatus,
-        status,
-        submittedByRole: isSuperAdmin ? void 0 : authUser?.role || "manager",
-        submittedByName: isSuperAdmin ? void 0 : authUser?.name || "Gaushala Custodian",
-        ...isSuperAdmin ? {
-          approvedBy: authUser?.name || "Super Admin",
-          approvedAt: (/* @__PURE__ */ new Date()).toISOString()
-        } : {}
-      };
-      saveAnimalMeta(animalData.name, animalData);
-      serverAnimals.set(animalData.name, animalData);
-      try {
-        let gosalaRec = await prisma.gosala.findFirst({
-          where: { name: animalData.gosala }
-        });
-        if (!gosalaRec) {
-          gosalaRec = await prisma.gosala.create({
-            data: {
-              name: animalData.gosala || "Vedic Gaushala",
-              region: "General Zone",
-              address: "Sanctuary Premises",
-              contactPhone: "+91 98000 00000",
-              contactEmail: "sanctuary@gomaa.in"
-            }
-          });
-        }
-        const aType = animalData.type === "Bull" ? "BULL" : animalData.type === "Calf" ? "CALF" : "COW";
-        await prisma.animal.upsert({
+      if (method === "GET" && !rawKey) {
+        const shelter = query.get("gosala") || query.get("shelter");
+        const rows = await prisma.animal.findMany({
           where: {
-            gosalaId_name: {
-              gosalaId: gosalaRec.id,
-              name: animalData.name
-            }
+            ...scope,
+            gosala: {
+              isActive: true,
+              ...shelter && shelter.toLowerCase() !== "all" ? { OR: [{ id: shelter }, { name: { equals: shelter, mode: "insensitive" } }] } : {}
+            },
+            ...!staff ? { isActive: true } : {}
           },
-          create: {
-            gosalaId: gosalaRec.id,
-            name: animalData.name,
-            type: aType,
-            breed: animalData.breed || null,
-            ageYears: animalData.ageYears || 5,
-            healthStatus: animalData.status === "Available" ? "HEALTHY" : "RESTING",
-            price: animalData.price || 3500,
-            isActive: isSuperAdmin,
-            metadata: {
-              approvalStatus,
-              submittedByRole: animalData.submittedByRole,
-              submittedByName: animalData.submittedByName
-            }
-          },
-          update: {
-            breed: animalData.breed || void 0,
-            ageYears: animalData.ageYears || void 0,
-            healthStatus: animalData.status === "Available" ? "HEALTHY" : void 0,
-            price: animalData.price || void 0,
-            isActive: isSuperAdmin,
-            metadata: {
-              approvalStatus,
-              submittedByRole: animalData.submittedByRole,
-              submittedByName: animalData.submittedByName
-            }
-          }
+          include: { gosala: true },
+          orderBy: { createdAt: "asc" }
         });
-      } catch (dbErr) {
-        console.warn("Database animal upsert warning (retained in serverAnimals & disk):", dbErr);
+        const animals = rows.filter((row) => !metadataObject(row.metadata).removedAt).map(serializeAnimal);
+        return { status: 200, body: { ok: true, animals } };
       }
-      wsHub.broadcastToChannel("channel:animals", "ANIMAL_REGISTERED", {
-        animal: animalData,
-        timestamp: (/* @__PURE__ */ new Date()).toISOString()
-      });
-      return { status: 201, body: { ok: true, animal: animalData } };
-    } catch (err) {
-      return { status: 500, body: { error: err.message || "Failed to persist animal" } };
-    }
-  }
-  const verifyAnimalMatch = pathname.match(/^\/api\/animals\/([^/]+)\/verify$/);
-  if (method === "POST" && verifyAnimalMatch) {
-    const denied = requireRole("super_admin");
-    if (denied) return denied;
-    const name = decodeURIComponent(verifyAnimalMatch[1]);
-    const { approved, reason } = body;
-    const existing = serverAnimals.get(name) || getAnimalMeta(name) || { name };
-    const updated = {
-      ...existing,
-      approvalStatus: approved ? "APPROVED" : "REJECTED",
-      status: approved ? "Available" : "Under Audit",
-      approvedBy: approved ? authUser?.name || "Super Admin" : void 0,
-      approvedAt: approved ? (/* @__PURE__ */ new Date()).toISOString() : void 0,
-      rejectionReason: approved ? void 0 : reason || "Photographs did not meet Super Admin verification criteria"
-    };
-    saveAnimalMeta(name, updated);
-    serverAnimals.set(name, updated);
-    try {
-      await prisma.animal.updateMany({
-        where: {
-          OR: [
-            { id: name },
-            { name: { equals: name, mode: "insensitive" } }
-          ]
-        },
-        data: {
-          isActive: Boolean(approved),
-          healthStatus: approved ? "HEALTHY" : "RESTING",
-          metadata: {
-            approvalStatus: approved ? "APPROVED" : "REJECTED",
-            approvedBy: approved ? authUser?.name || "Super Admin" : void 0,
-            rejectionReason: approved ? void 0 : reason || "Photographs did not meet Super Admin verification criteria"
-          }
+      const raw = body.animal && typeof body.animal === "object" ? body.animal : body;
+      const details = animalMetadata(raw);
+      for (const [key, min, max] of [["maxDailyTrips", 1, 24], ["cooldownMinutes", 0, 1440], ["maxRadiusKm", 1, 500]]) {
+        if (details[key] !== void 0 && (!Number.isInteger(details[key]) || Number(details[key]) < min || Number(details[key]) > max)) {
+          return { status: 400, body: { error: `Enter a valid ${key}` } };
         }
-      });
-    } catch (e) {
-      console.warn("DB update warning in animal verify:", e);
-    }
-    wsHub.broadcastToChannel("channel:animals", "ANIMAL_VERIFIED", {
-      animal: updated,
-      approved: Boolean(approved),
-      timestamp: (/* @__PURE__ */ new Date()).toISOString()
-    });
-    return { status: 200, body: { ok: true, animal: updated } };
-  }
-  const putAnimalMatch = pathname.match(/^\/api\/animals\/([^/]+)$/);
-  if (method === "PUT" && putAnimalMatch) {
-    const name = decodeURIComponent(putAnimalMatch[1]);
-    const existing = serverAnimals.get(name) || getAnimalMeta(name) || { name };
-    const updated = { ...existing, ...body };
-    saveAnimalMeta(name, updated);
-    serverAnimals.set(name, updated);
-    try {
-      await prisma.animal.updateMany({
-        where: {
-          OR: [
-            { id: name },
-            { name: { equals: name, mode: "insensitive" } },
-            { name: { contains: name, mode: "insensitive" } }
-          ]
-        },
-        data: {
-          breed: updated.breed || void 0,
-          ageYears: updated.ageYears !== void 0 ? Number(updated.ageYears) : void 0,
-          price: updated.price !== void 0 ? Number(updated.price) : void 0
+      }
+      if (method === "POST" && !rawKey) {
+        const name = typeof raw.name === "string" ? raw.name.trim() : "";
+        const type = animalType(raw.type ?? "Cow");
+        if (!name || !type || raw.price !== void 0 && (!Number.isInteger(raw.price) || raw.price < 1)) {
+          return { status: 400, body: { error: "A name, supported animal type and valid price are required" } };
         }
-      });
-    } catch {
-    }
-    wsHub.broadcastToChannel("channel:animals", "ANIMAL_UPDATED", {
-      animal: updated,
-      timestamp: (/* @__PURE__ */ new Date()).toISOString()
-    });
-    return { status: 200, body: { ok: true, animal: updated } };
-  }
-  if (method === "DELETE" && putAnimalMatch) {
-    const name = decodeURIComponent(putAnimalMatch[1]);
-    serverAnimals.delete(name);
-    deleteAnimalMeta(name);
-    try {
-      await prisma.animal.deleteMany({ where: { name } });
-    } catch {
-    }
-    wsHub.broadcastToChannel("channel:animals", "ANIMAL_DELETED", {
-      name,
-      timestamp: (/* @__PURE__ */ new Date()).toISOString()
-    });
-    return { status: 200, body: { ok: true, deleted: name } };
-  }
-  if (method === "GET" && pathname === "/api/vets") {
-    try {
-      const gosalaQuery = query.get("gosala") || query.get("gosalaId") || query.get("gosalaName");
-      const where = {};
-      if (authUser?.role === "manager") {
-        const assignments = await prisma.gosalaManagerAssignment.findMany({
-          where: { userId: authUser.userId, status: "Active" },
+        const gosalaKey = String(raw.gosalaId || raw.gosala || "").trim();
+        const gosala = await prisma.gosala.findFirst({
+          where: { isActive: true, OR: [{ id: gosalaKey }, { name: { equals: gosalaKey, mode: "insensitive" } }] },
+          select: { id: true }
+        });
+        if (!gosala) return { status: 404, body: { error: "Choose an existing Gaushala" } };
+        if (portfolio && !portfolio.some((g) => g.id === gosala.id)) {
+          return { status: 403, body: { error: "Gaushala is outside your portfolio" } };
+        }
+        const isActive = authUser?.role === "super_admin";
+        const registered = await prisma.animal.create({
+          data: {
+            gosalaId: gosala.id,
+            name,
+            type,
+            isActive,
+            breed: typeof raw.breed === "string" ? raw.breed : void 0,
+            ageYears: Number.isInteger(raw.ageYears) && raw.ageYears >= 0 ? raw.ageYears : void 0,
+            price: raw.price,
+            healthStatus: isActive ? "HEALTHY" : "RESTING",
+            metadata: {
+              ...details,
+              status: isActive ? "Available" : "Under Audit",
+              approvalStatus: isActive ? "APPROVED" : "PENDING_SUPER_ADMIN",
+              submittedByRole: authUser?.role,
+              submittedByName: authUser?.name
+            }
+          },
           include: { gosala: true }
         });
-        const dbNames = assignments.map((a) => a.gosala?.name).filter(Boolean);
-        const myAssignedNames = Array.from(/* @__PURE__ */ new Set([...dbNames, ...authUser.gosalaNames || []]));
-        if (myAssignedNames.length === 0) {
-          return { status: 200, body: { ok: true, vets: [] } };
-        }
-        where.OR = [
-          ...myAssignedNames.map((gn) => ({ gosala: { name: { equals: gn, mode: "insensitive" } } })),
-          ...myAssignedNames.map((gn) => ({ assignedGosalas: { has: gn } }))
-        ];
-      } else if (authUser?.role === "admin") {
-        const adminEmail = (authUser.email || "").toLowerCase().trim();
-        const adminId = authUser.userId || "";
-        const allGosalas = await prisma.gosala.findMany({ where: { isActive: true } });
-        const myGosalaNames = allGosalas.filter((g) => {
-          const meta = g.metadata && typeof g.metadata === "object" ? g.metadata : getGosalaMeta(g.id, g.name);
-          const gEmail = (g.adminEmail || meta.governingAdminEmail || meta.adminEmail || "").toLowerCase().trim();
-          const gAdminId = g.adminId || meta.adminId;
-          if (gAdminId && adminId && gAdminId !== adminId) return false;
-          if (gEmail && adminEmail && gEmail !== adminEmail) return false;
-          return Boolean(adminId && gAdminId === adminId || adminEmail && gEmail === adminEmail);
-        }).map((g) => g.name);
-        if (myGosalaNames.length === 0) {
-          return { status: 200, body: { ok: true, vets: [] } };
-        }
-        where.OR = [
-          ...myGosalaNames.map((gn) => ({ gosala: { name: { equals: gn, mode: "insensitive" } } })),
-          ...myGosalaNames.map((gn) => ({ assignedGosalas: { has: gn } }))
-        ];
-      } else if (gosalaQuery) {
-        where.OR = [
-          { gosalaId: gosalaQuery },
-          { gosala: { name: { contains: gosalaQuery, mode: "insensitive" } } },
-          { assignedGosalas: { has: gosalaQuery } }
-        ];
+        const animal2 = serializeAnimal(registered);
+        wsHub.broadcastToChannel("channel:animals", "ANIMAL_REGISTERED", { animalId: animal2.id });
+        return { status: 201, body: { ok: true, animal: animal2 } };
       }
-      const vets = await prisma.empanelledVet.findMany({
-        where,
-        include: { gosala: { select: { id: true, name: true, region: true } } },
-        orderBy: { createdAt: "asc" }
+      if (!rawKey || method === "GET") return { status: 404, body: { error: "Herd endpoint not found" } };
+      const { animal: existing, ambiguous } = await findAnimal(decodeURIComponent(rawKey), scope);
+      if (ambiguous) return { status: 409, body: { error: "Multiple animals share that name. Select a Gaushala or use the animal ID." } };
+      if (!existing || metadataObject(existing.metadata).removedAt) return { status: 404, body: { error: "Animal not found in your portfolio" } };
+      const current = metadataObject(existing.metadata);
+      const patch = {};
+      if (method === "POST" && operation === "verify") {
+        if (authUser?.role !== "super_admin") return { status: 403, body: { error: "Only Super Admin can verify animals" } };
+        if (typeof body.approved !== "boolean") return { status: 400, body: { error: "Choose whether to approve the animal" } };
+        patch.isActive = body.approved;
+        patch.healthStatus = body.approved ? "HEALTHY" : "RESTING";
+        patch.metadata = {
+          ...current,
+          status: body.approved ? "Available" : "Under Audit",
+          approvalStatus: body.approved ? "APPROVED" : "REJECTED",
+          approvedBy: body.approved ? authUser.name : null,
+          approvedAt: body.approved ? (/* @__PURE__ */ new Date()).toISOString() : null,
+          rejectionReason: body.approved ? null : String(body.reason || "Verification declined")
+        };
+      } else if (method === "POST" && operation === "status") {
+        const status = body.status;
+        if (!["Available", "In Transit", "In Seva", "Resting Buffer", "Vet Care", "Heat Hold", "Recovering", "Under Audit"].includes(status)) {
+          return { status: 400, body: { error: "Choose a valid animal status" } };
+        }
+        if (!existing.isActive) return { status: 409, body: { error: "The animal must be approved before changing its operational status" } };
+        patch.healthStatus = status === "Vet Care" || status === "Recovering" ? "MEDICAL_ATTENTION" : ["Resting Buffer", "Heat Hold", "Under Audit"].includes(status) ? "RESTING" : "HEALTHY";
+        patch.metadata = { ...current, ...details, status, ...typeof body.reason === "string" ? { healthNotes: body.reason } : {} };
+      } else if (method === "PUT" && !operation) {
+        if (raw.price !== void 0 && raw.price !== existing.price && authUser?.role !== "super_admin") {
+          return { status: 403, body: { error: "Only Super Admin can change animal prices" } };
+        }
+        if (raw.price !== void 0 && (!Number.isInteger(raw.price) || raw.price <= 0)) {
+          return { status: 400, body: { error: "Enter a valid whole-rupee price" } };
+        }
+        if (raw.name !== void 0 && (typeof raw.name !== "string" || !raw.name.trim())) {
+          return { status: 400, body: { error: "Enter an animal name" } };
+        }
+        patch.name = raw.name?.trim();
+        if (raw.type !== void 0 && !animalType(raw.type)) {
+          return { status: 400, body: { error: "Choose a valid animal type" } };
+        }
+        patch.type = raw.type === void 0 ? void 0 : animalType(raw.type);
+        patch.breed = typeof raw.breed === "string" ? raw.breed : void 0;
+        patch.ageYears = Number.isInteger(raw.ageYears) && raw.ageYears >= 0 ? raw.ageYears : void 0;
+        patch.price = raw.price;
+        patch.metadata = { ...current, ...details };
+      } else if (method === "DELETE" && !operation) {
+        patch.isActive = false;
+        patch.healthStatus = "INACTIVE";
+        patch.metadata = { ...current, removedAt: (/* @__PURE__ */ new Date()).toISOString() };
+      } else {
+        return { status: 404, body: { error: "Herd endpoint not found" } };
+      }
+      const updated = await prisma.animal.update({
+        where: { id: existing.id, updatedAt: existing.updatedAt },
+        data: patch,
+        include: { gosala: true }
       });
-      return { status: 200, body: { ok: true, vets } };
-    } catch (e) {
-      console.warn("[GET /api/vets] DB fallback notice:", e?.message);
-      return { status: 200, body: { ok: true, vets: [] } };
+      const animal = serializeAnimal(updated);
+      if (method === "DELETE") {
+        wsHub.broadcastToChannel("channel:animals", "ANIMAL_DELETED", { id: animal.id, name: animal.name });
+        return { status: 200, body: { ok: true, deleted: animal.id } };
+      }
+      wsHub.broadcastToChannel("channel:animals", "ANIMAL_UPDATED", { animalId: animal.id });
+      return { status: 200, body: { ok: true, success: true, animal } };
+    } catch (err) {
+      if (err?.code === "P2002") return { status: 409, body: { error: "That Gaushala already has an animal with this name" } };
+      if (err?.code === "P2025") return { status: 409, body: { error: "The animal has changed. Refresh and try again." } };
+      console.error("[herd] Failed to load or save animal", err);
+      return { status: 503, body: { error: "The herd service is unavailable" } };
     }
   }
-  if (method === "POST" && pathname === "/api/vets") {
+  const vetMatch = pathname.match(/^\/api\/vets(?:\/([^/]+))?$/);
+  if (vetMatch) {
+    const id = vetMatch[1];
+    const staff = authUser && ["super_admin", "admin", "manager"].includes(authUser.role);
+    if (method !== "GET" && !staff) return { status: 403, body: { error: "Veterinary roster changes require a staff account" } };
+    const portfolio = staff && authUser.role !== "super_admin" ? await gosalasFor(authUser) : null;
+    const include = { gosala: { select: { id: true, name: true, region: true } } };
+    try {
+      if (method === "GET" && !id) {
+        const key2 = query.get("gosala") || query.get("gosalaId") || query.get("gosalaName");
+        const vets = await prisma.empanelledVet.findMany({
+          where: { AND: [
+            ...portfolio ? [{ OR: [
+              { gosalaId: { in: portfolio.map((g) => g.id) } },
+              { gosalaId: null, assignedGosalas: { hasSome: portfolio.map((g) => g.name) } }
+            ] }] : [],
+            ...key2 ? [{ OR: [
+              { gosalaId: key2 },
+              { gosala: { name: key2 } },
+              { assignedGosalas: { has: key2 } }
+            ] }] : []
+          ] },
+          include,
+          orderBy: { createdAt: "asc" }
+        });
+        return { status: 200, body: { ok: true, vets } };
+      }
+      const existing = id ? await prisma.empanelledVet.findUnique({ where: { id } }) : null;
+      if (id && !existing) return { status: 404, body: { error: "Veterinarian not found" } };
+      if (existing && portfolio) {
+        const inPortfolio = existing.gosalaId ? portfolio.some((g) => g.id === existing.gosalaId) : existing.assignedGosalas.length > 0 && existing.assignedGosalas.every((name) => portfolio.some((g) => g.name === name));
+        if (!inPortfolio) return { status: 403, body: { error: "Veterinarian is outside your Gaushala portfolio" } };
+      }
+      if (method === "DELETE" && existing) {
+        await prisma.empanelledVet.delete({ where: { id: existing.id } });
+        return { status: 200, body: { ok: true, deleted: existing.id } };
+      }
+      if (!(method === "PUT" && existing) && !(method === "POST" && !id)) {
+        return { status: 404, body: { error: "Veterinary roster endpoint not found" } };
+      }
+      const raw = body.vet || body;
+      const textFields = ["name", "qualification", "regNo", "clinic", "phone", "address", "specialization"];
+      const fields = Object.fromEntries(textFields.map((field) => [field, typeof raw[field] === "string" ? raw[field].trim() : existing?.[field] ?? ""]));
+      if (!fields.name || !fields.regNo) return { status: 400, body: { error: "Veterinarian name and registration number are required" } };
+      const named = Array.isArray(raw.assignedGosalas) ? raw.assignedGosalas.filter((name) => typeof name === "string") : void 0;
+      const key = raw.gosalaId ?? raw.gosalaName ?? (named?.length === 1 && named[0] !== "All Gaushalas" ? named[0] : void 0);
+      const target = key ? await prisma.gosala.findFirst({
+        where: { isActive: true, OR: [{ id: String(key) }, { name: { equals: String(key), mode: "insensitive" } }] }
+      }) : null;
+      if (key && !target) return { status: 400, body: { error: "Choose an existing Gaushala" } };
+      const assigned = target || (!existing && portfolio?.length === 1 ? portfolio[0] : null);
+      if (portfolio && (assigned && !portfolio.some((g) => g.id === assigned.id) || named && named.some((name) => !portfolio.some((g) => g.name === name)) || !existing && !assigned && !named?.length)) {
+        return { status: 403, body: { error: "Choose Gaushalas in your portfolio" } };
+      }
+      const data = {
+        ...fields,
+        emergency24x7: typeof raw.emergency24x7 === "boolean" ? raw.emergency24x7 : existing?.emergency24x7 ?? true,
+        gosalaId: assigned?.id ?? (named ? null : existing?.gosalaId ?? null),
+        assignedGosalas: named ?? (assigned ? [assigned.name] : existing?.assignedGosalas ?? [])
+      };
+      const vet = existing ? await prisma.empanelledVet.update({ where: { id: existing.id, updatedAt: existing.updatedAt }, data, include }) : await prisma.empanelledVet.create({ data, include });
+      wsHub.broadcastToChannel("channel:animals", "VET_UPDATED", { vetId: vet.id });
+      return { status: existing ? 200 : 201, body: { ok: true, vet } };
+    } catch (err) {
+      if (err?.code === "P2002") return { status: 409, body: { error: "This veterinary registration number is already in use" } };
+      if (err?.code === "P2025") return { status: 409, body: { error: "The veterinary record has changed. Refresh and try again." } };
+      console.error("[vets]", err);
+      return { status: 503, body: { error: "The veterinary roster is unavailable" } };
+    }
+  }
+  if (method === "GET" && pathname === "/api/slots/blocks") {
     const denied = requireRole("super_admin", "admin", "manager");
     if (denied) return denied;
-    const vet = body.vet || body;
-    const id = vet.id || `VET-${Date.now()}`;
-    let gosalaId = vet.gosalaId;
-    if (!gosalaId && vet.gosalaName) {
-      const g = await prisma.gosala.findFirst({
-        where: { name: { equals: vet.gosalaName, mode: "insensitive" } }
-      });
-      if (g) gosalaId = g.id;
-    }
-    if (!gosalaId && authUser?.role === "manager" && authUser.gosalaNames?.[0]) {
-      const g = await prisma.gosala.findFirst({
-        where: { name: { equals: authUser.gosalaNames[0], mode: "insensitive" } }
-      });
-      if (g) gosalaId = g.id;
-    }
-    try {
-      const fullVet = await prisma.empanelledVet.upsert({
-        where: { regNo: vet.regNo || id },
-        update: {
-          gosalaId: gosalaId || void 0,
-          name: vet.name,
-          qualification: vet.qualification || "B.V.Sc",
-          clinic: vet.clinic || "Local Veterinary Clinic",
-          phone: vet.phone || "+91 98000 00000",
-          address: vet.address || "Veterinary Center",
-          specialization: vet.specialization || "General Bovine Care",
-          emergency24x7: vet.emergency24x7 ?? true,
-          assignedGosalas: vet.assignedGosalas || (vet.gosalaName ? [vet.gosalaName] : ["All Gaushalas"])
-        },
-        create: {
-          id,
-          gosalaId: gosalaId || null,
-          name: vet.name,
-          qualification: vet.qualification || "B.V.Sc",
-          regNo: vet.regNo || `REG-${Date.now()}`,
-          clinic: vet.clinic || "Local Veterinary Clinic",
-          phone: vet.phone || "+91 98000 00000",
-          address: vet.address || "Veterinary Center",
-          specialization: vet.specialization || "General Bovine Care",
-          emergency24x7: vet.emergency24x7 ?? true,
-          assignedGosalas: vet.assignedGosalas || (vet.gosalaName ? [vet.gosalaName] : ["All Gaushalas"])
-        },
-        include: { gosala: { select: { id: true, name: true, region: true } } }
-      });
-      wsHub.broadcastToChannel("channel:animals", "VET_UPDATED", {
-        vet: fullVet,
-        timestamp: (/* @__PURE__ */ new Date()).toISOString()
-      });
-      return { status: 201, body: { ok: true, vet: fullVet } };
-    } catch (e) {
-      return { status: 500, body: { error: e.message } };
-    }
-  }
-  const putVetMatch = pathname.match(/^\/api\/vets\/([^/]+)$/);
-  if (method === "PUT" && putVetMatch) {
-    const id = putVetMatch[1];
-    try {
-      const updated = await prisma.empanelledVet.update({
-        where: { id },
-        data: { ...body }
-      });
-      wsHub.broadcastToChannel("channel:animals", "VET_UPDATED", {
-        vet: updated,
-        timestamp: (/* @__PURE__ */ new Date()).toISOString()
-      });
-      return { status: 200, body: { ok: true, vet: updated } };
-    } catch (e) {
-      return { status: 500, body: { error: e.message } };
-    }
-  }
-  if (method === "DELETE" && putVetMatch) {
-    const id = putVetMatch[1];
-    try {
-      await prisma.empanelledVet.delete({ where: { id } });
-      return { status: 200, body: { ok: true, deleted: id } };
-    } catch (e) {
-      return { status: 500, body: { error: e.message } };
-    }
+    const portfolio = authUser?.role === "super_admin" ? null : await gosalasFor(authUser);
+    const blocks = await prisma.animalScheduleBlock.findMany({
+      where: portfolio ? { animal: { gosalaId: { in: portfolio.map((g) => g.id) } } } : {},
+      select: { animalName: true, animalId: true, date: true, timeSlot: true }
+    });
+    return { status: 200, body: { blocks } };
   }
   if (method === "POST" && pathname === "/api/slots/toggle-block") {
-    const { animal, date, time, reason } = body;
-    const existing = await prisma.animalScheduleBlock.findFirst({
-      where: {
-        OR: [
-          { animalName: { equals: animal, mode: "insensitive" } },
-          { animalId: animal }
-        ],
-        date,
-        timeSlot: time
-      }
-    });
-    if (existing) {
-      await prisma.animalScheduleBlock.delete({ where: { id: existing.id } });
-      return { status: 200, body: { ok: true, blocked: false, unblocked: true } };
-    } else {
-      let a = await prisma.animal.findFirst({
-        where: {
-          OR: [
-            { id: animal },
-            { name: { equals: animal, mode: "insensitive" } }
-          ]
-        }
-      });
-      if (!a) {
-        const fallbackGosala = await prisma.gosala.findFirst() || await prisma.gosala.create({
-          data: {
-            name: "Vedic Gosala",
-            region: "General Zone",
-            address: "Sanctuary"
-          }
-        });
-        a = await prisma.animal.create({
-          data: {
-            name: animal,
-            type: "COW",
-            gosalaId: fallbackGosala.id,
-            price: 2500,
-            healthStatus: "HEALTHY",
-            isActive: true
-          }
-        });
-      }
-      await prisma.animalScheduleBlock.create({
-        data: {
-          animalId: a.id,
-          animalName: a.name || animal,
-          date,
-          timeSlot: time,
-          reason: reason || "Manager manual operational block",
-          blockedById: authUser?.userId
-        }
-      });
-      return { status: 200, body: { ok: true, blocked: true, unblocked: false } };
+    const denied = requireRole("super_admin", "admin", "manager");
+    if (denied) return denied;
+    const { animal, date, time, reason, blocked } = body;
+    if (typeof animal !== "string" || typeof date !== "string" || !date.trim() || !validSlotTime(time, 1)) {
+      return { status: 400, body: { error: "Animal, date and time are required" } };
     }
-  }
-  const animalStatusMatch = pathname.match(/^\/api\/animals\/([^/]+)\/status$/);
-  if (method === "POST" && animalStatusMatch) {
-    const animalName = decodeURIComponent(animalStatusMatch[1]);
-    const { status, reason, cooldownMinutes } = body;
-    wsHub.broadcastToChannel("channel:animals", "ANIMAL_STATUS_CHANGED", {
-      animal: animalName,
-      status,
-      reason,
-      cooldownMinutes: cooldownMinutes || 90,
-      timestamp: (/* @__PURE__ */ new Date()).toISOString()
-    });
-    wsHub.broadcastToChannel("channel:admin", "ROLE_ALERT", {
-      targetRole: "OPERATIONS_ADMIN",
-      title: `Animal Status Updated: ${animalName}`,
-      message: `${animalName} status set to ${status}${reason ? ` (${reason})` : ""}`,
-      priority: status === "Vet Care" || status === "Heat Hold" ? "HIGH" : "NORMAL",
-      timestamp: (/* @__PURE__ */ new Date()).toISOString()
-    });
-    return {
-      status: 200,
-      body: {
-        success: true,
-        animal: animalName,
-        status,
-        reason,
-        cooldownMinutes: cooldownMinutes || 90
+    const portfolio = authUser?.role === "super_admin" ? null : await gosalasFor(authUser);
+    const scope = portfolio ? { gosalaId: { in: portfolio.map((g) => g.id) } } : {};
+    const { animal: record, ambiguous } = await findAnimal(animal, { ...scope, isActive: true });
+    if (!record) return { status: ambiguous ? 409 : 404, body: { error: ambiguous ? "Choose an animal by ID" : "Animal not found in your portfolio" } };
+    const next = await runLedgerTx(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM animals WHERE id = ${record.id} FOR UPDATE`;
+      const start = toMinutes(time);
+      const timeSlot = `${String(Math.floor(start / 60)).padStart(2, "0")}:${String(start % 60).padStart(2, "0")}`;
+      const where = { animalId: record.id, date: { in: expandDateCandidates(date) } };
+      const matches = (await tx.animalScheduleBlock.findMany({ where })).filter((row) => toMinutes(row.timeSlot) === start);
+      const shouldBlock = typeof blocked === "boolean" ? blocked : !matches.length;
+      if (!shouldBlock && matches.length) await tx.animalScheduleBlock.deleteMany({ where: { id: { in: matches.map((row) => row.id) } } });
+      if (shouldBlock && !matches.length) {
+        await tx.animalScheduleBlock.create({ data: {
+          animalId: record.id,
+          animalName: record.name,
+          date: normalizeDateStr(date),
+          timeSlot,
+          reason: typeof reason === "string" ? reason : "Scheduled welfare block",
+          blockedById: authUser.userId
+        } });
       }
+      return shouldBlock;
+    });
+    return { status: 200, body: { ok: true, blocked: next, unblocked: !next } };
+  }
+  const profileRoleMatch = pathname.match(/^\/api\/profiles(?:\/([^/]+))?$/);
+  if (profileRoleMatch && authUser) {
+    const role = authUser.role;
+    if (profileRoleMatch[1] && profileRoleMatch[1] !== role) {
+      return { status: 403, body: { error: "You can only access your own profile" } };
+    }
+    const fields = {
+      customer: ["customerData", ["address", "city", "gotra", "preferredCeremony", "aadhaarNumber", "familyMembers"]],
+      manager: ["managerData", ["dailySevaCeiling", "restingBufferMin"]],
+      driver: ["driverData", ["vehicleNumber", "vehicleType", "licenseNumber"]],
+      admin: ["adminData", ["designation", "department"]],
+      super_admin: ["adminData", ["designation", "department"]]
     };
-  }
-  if (method === "GET" && pathname === "/api/profiles") {
-    const profiles = await resolveRoleProfilesFromDB();
-    return { status: 200, body: { profiles } };
-  }
-  const profileRoleMatch = pathname.match(/^\/api\/profiles\/([^/]+)$/);
-  if (method === "GET" && profileRoleMatch) {
-    const roleKey = profileRoleMatch[1];
-    const profiles = await resolveRoleProfilesFromDB();
-    const p = profiles[roleKey];
-    if (!p)
+    const [field, editable] = fields[role];
+    const profileFor = (user) => {
+      const meta = metadataObject(user.metadata);
       return {
-        status: 404,
-        body: { error: `Profile for role ${roleKey} not found` }
+        id: user.id,
+        uniqueId: user.uniqueId,
+        role,
+        name: user.name,
+        email: user.email,
+        phone: user.phone,
+        avatar: user.avatar,
+        [field]: meta[field]
       };
-    return { status: 200, body: { profile: p } };
-  }
-  if ((method === "PUT" || method === "POST") && profileRoleMatch) {
-    const roleKey = profileRoleMatch[1];
-    const profiles = await resolveRoleProfilesFromDB();
-    const existing = profiles[roleKey] || {
-      id: `USER-${roleKey.toUpperCase()}`,
-      role: roleKey
-    };
-    const updated = {
-      ...existing,
-      ...body,
-      customerData: body.customerData ? { ...existing.customerData || {}, ...body.customerData } : existing.customerData,
-      managerData: body.managerData ? { ...existing.managerData || {}, ...body.managerData } : existing.managerData,
-      driverData: body.driverData ? { ...existing.driverData || {}, ...body.driverData } : existing.driverData,
-      adminData: body.adminData ? { ...existing.adminData || {}, ...body.adminData } : existing.adminData,
-      bankDetails: body.bankDetails !== void 0 ? body.bankDetails ? { ...existing.bankDetails || {}, ...body.bankDetails } : void 0 : existing.bankDetails,
-      settlementSchedule: body.settlementSchedule !== void 0 ? body.settlementSchedule ? { ...existing.settlementSchedule || {}, ...body.settlementSchedule } : void 0 : existing.settlementSchedule
-    };
-    const roleEnum = roleKey === "customer" ? "CUSTOMER" : roleKey === "manager" ? "GOSALA_MANAGER" : roleKey === "driver" ? "DRIVER" : roleKey === "super_admin" ? "SUPER_ADMIN" : "OPERATIONS_ADMIN";
-    const metadataToSave = {
-      customerData: updated.customerData,
-      managerData: updated.managerData,
-      driverData: updated.driverData,
-      adminData: updated.adminData,
-      bankDetails: updated.bankDetails,
-      settlementSchedule: updated.settlementSchedule
     };
     try {
-      const existingUser = await prisma.user.findFirst({
-        where: {
-          OR: [
-            ...updated.email ? [{ email: updated.email }] : [],
-            { role: roleEnum }
-          ]
+      const user = await prisma.user.findUnique({ where: { id: authUser.userId } });
+      if (!user?.isActive) return { status: 404, body: { error: "Your profile is unavailable" } };
+      if (method === "GET") {
+        const profile = profileFor(user);
+        return { status: 200, body: profileRoleMatch[1] ? { profile } : { profiles: { [role]: profile } } };
+      }
+      if (!profileRoleMatch[1] || !["PUT", "POST"].includes(method)) {
+        return { status: 404, body: { error: "Profile endpoint not found" } };
+      }
+      if (body.bankDetails || body.settlementSchedule) {
+        return { status: 400, body: { error: "Use the wallet to manage payout accounts and settlements" } };
+      }
+      if (body.email && String(body.email).trim().toLowerCase() !== user.email.toLowerCase()) {
+        return { status: 400, body: { error: "The sign-in email cannot be changed from this profile" } };
+      }
+      const meta = metadataObject(user.metadata);
+      const incoming = metadataObject(body[field]);
+      const changes = Object.fromEntries(editable.filter((key) => incoming[key] !== void 0).map((key) => [key, incoming[key]]));
+      const updated = await prisma.user.update({
+        where: { id: user.id, updatedAt: user.updatedAt },
+        data: {
+          name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : user.name,
+          phone: typeof body.phone === "string" && body.phone.trim() ? body.phone.trim() : user.phone,
+          metadata: { ...meta, ...Object.keys(changes).length ? { [field]: { ...metadataObject(meta[field]), ...changes } } : {} }
         }
       });
-      if (existingUser) {
-        const currentMeta = existingUser.metadata || {};
-        await prisma.user.update({
-          where: { id: existingUser.id },
-          data: {
-            name: updated.name || existingUser.name,
-            phone: updated.phone || existingUser.phone,
-            metadata: { ...currentMeta, ...metadataToSave }
-          }
-        });
-      } else if (updated.email) {
-        await prisma.user.create({
-          data: {
-            name: updated.name || "User",
-            email: updated.email,
-            phone: updated.phone || "+91 98000 00000",
-            role: roleEnum,
-            metadata: metadataToSave
-          }
-        });
-      }
-    } catch (e) {
-      console.warn("Profile DB update warning:", e?.message);
+      return { status: 200, body: { success: true, profile: profileFor(updated) } };
+    } catch (err) {
+      if (err?.code === "P2025") return { status: 409, body: { error: "Your profile changed. Reload it and try again." } };
+      console.error("[profiles]", err);
+      return { status: 503, body: { error: "Profile service is unavailable" } };
     }
-    return { status: 200, body: { success: true, profile: updated } };
   }
   return { status: 404, body: { error: "Endpoint not found" } };
 }

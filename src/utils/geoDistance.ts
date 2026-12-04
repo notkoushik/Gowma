@@ -81,7 +81,7 @@ export function sortGaushalasByProximity<T extends GeoLocationTarget>(
   gaushalas: T[],
   userLat: number | null,
   userLng: number | null,
-): { gosala: T serviceability: ServiceabilityInfo }[] {
+): { gosala: T; serviceability: ServiceabilityInfo }[] {
   return gaushalas
     .map((g) => ({
       gosala: g,

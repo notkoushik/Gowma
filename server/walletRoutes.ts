@@ -6,11 +6,11 @@ import { ensureSystemWallets, LedgerError, runLedgerTx } from "./services/ledger
 import {
   approveSettlement,
   backfillSettlements,
-  computeShares,
   decideSplitChange,
   getReleaseCredits,
-  getManagerBpFor,
+  getPlatformBpFor,
   getWalletConfig,
+  isFixedCommission,
   refundSettlement,
   rejectSettlement,
   requestSplitChange,
@@ -106,18 +106,16 @@ function mapLedgerError(err: any): HandlerResponse {
 }
 
 /** Gaushalas this user may act for. Super Admin: all. Admin: those they govern. Manager: those they manage. */
-async function gosalasFor(user: JwtPayload) {
+export async function gosalasFor(user: JwtPayload) {
   const r = (user.role || "").toLowerCase() === "gosala_manager" ? "manager" : (user.role || "").toLowerCase() === "operations_admin" ? "admin" : (user.role || "").toLowerCase()
   if (r === "super_admin") return prisma.gosala.findMany({ where: { isActive: true }, orderBy: { name: "asc" } })
   if (r === "admin") {
     const adminEmail = (user.email || "").toLowerCase().trim()
     const allGosalas = await prisma.gosala.findMany({ where: { isActive: true }, orderBy: { name: "asc" } })
-    return allGosalas.filter((g: any) => {
+    return allGosalas.filter((g) => {
       const gEmail = (g.adminEmail || "").toLowerCase().trim()
       const gAdminId = g.adminId
-      if (gAdminId && user.userId && gAdminId !== user.userId) return false
-      if (gEmail && adminEmail && gEmail !== adminEmail) return false
-      return Boolean((user.userId && gAdminId === user.userId) || (adminEmail && gEmail === adminEmail))
+      return gAdminId ? gAdminId === user.userId : Boolean(adminEmail && gEmail === adminEmail)
     })
   }
   if (r === "manager") {
@@ -125,16 +123,15 @@ async function gosalasFor(user: JwtPayload) {
       where: { userId: user.userId, status: "Active" },
       include: { gosala: true },
     })
-    const matched = assignments.map((a: any) => a.gosala).filter(Boolean)
+    const matched = assignments.map((assignment) => assignment.gosala).filter((gosala) => gosala.isActive)
     if (matched.length > 0) return matched
 
     // Fallback: match by gosala metadata or adminId
     const allGosalas = await prisma.gosala.findMany({ where: { isActive: true }, orderBy: { name: "asc" } })
     return allGosalas.filter((g: any) => {
       const meta = (g.metadata && typeof g.metadata === "object") ? (g.metadata as any) : {}
-      return meta.managerId === user.userId ||
-        (user.name && meta.managerName && meta.managerName.toLowerCase() === user.name.toLowerCase()) ||
-        g.adminId === user.userId
+      return !meta.isActingManager && (meta.managerId === user.userId ||
+        Boolean(user.uniqueId && meta.managerId === user.uniqueId))
     })
   }
   return []
@@ -418,7 +415,17 @@ export async function handleWalletRoutes(args: {
       const rows = gosalas.map((g) => {
         const own = byKey.get(g.id)
         const managerBp = own ?? def ?? DEFAULT_MANAGER_BP
-        return { gosalaId: g.id, gosalaName: g.name, managerPct: managerBp / 100, adminPct: (BP_TOTAL - cfg.platformBp - managerBp) / 100, isDefault: own === undefined }
+        const fixed = isFixedCommission(g.commissionType)
+        const platformBp = getPlatformBpFor(g, cfg.platformBp)
+        return {
+          gosalaId: g.id,
+          gosalaName: g.name,
+          managerPct: managerBp / 100,
+          adminPct: fixed ? null : Math.max(0, BP_TOTAL - platformBp - managerBp) / 100,
+          platformPct: fixed ? null : platformBp / 100,
+          platformFixedRupees: fixed ? g.commissionValue ?? 400 : null,
+          isDefault: own === undefined,
+        }
       })
       return ok({
         platformPct: cfg.platformBp / 100,
@@ -505,62 +512,13 @@ export async function handleWalletRoutes(args: {
       })
       const byId = new Map(bookings.map((b) => [b.id, b]))
 
-      const policies = await prisma.splitPolicy.findMany()
-      const defaultPolicy = policies.find((p) => p.policyKey === "DEFAULT")
-      const defaultManagerBp = defaultPolicy?.managerBp ?? DEFAULT_MANAGER_BP
-      const policyByGosala = new Map<string, number>()
-      for (const p of policies) {
-        if (p.gosalaId) policyByGosala.set(p.gosalaId, p.managerBp)
-        if (p.policyKey && p.policyKey !== "DEFAULT") policyByGosala.set(p.policyKey, p.managerBp)
-      }
-      const gosalaRecords = await prisma.gosala.findMany({
-        where: { id: { in: rows.map((r) => r.gosalaId).filter(Boolean) } },
-        select: { id: true, commissionValue: true, metadata: true },
-      })
-      const gosalaCommissionMap = new Map<string, number>()
-      for (const g of gosalaRecords) {
-        if (g.commissionValue !== null && g.commissionValue !== undefined) {
-          gosalaCommissionMap.set(g.id, Math.round(Number(g.commissionValue) * 100))
-        } else if (g.metadata && typeof g.metadata === "object" && (g.metadata as any).customCommissionPct !== undefined) {
-          gosalaCommissionMap.set(g.id, Math.round(Number((g.metadata as any).customCommissionPct) * 100))
-        }
-      }
-      const cfg = await getWalletConfig()
-
-      const settlements = rows.map((s) => {
-        let adminRupees = rupees(s.adminPaise)
-        let managerRupees = rupees(s.managerPaise)
-        let adminPct = s.adminBp / 100
-        let managerPct = s.managerBp / 100
-        let platformRupees = rupees(s.platformPaise)
-        let platformPct = s.platformBp / 100
-
-        // For pending settlements, dynamically reflect active approved split policy
-        if (s.status === "READY_FOR_APPROVAL" || s.status === "HELD") {
-          const activeManagerBp = policyByGosala.get(s.gosalaId) ?? defaultManagerBp
-          const platformBp = gosalaCommissionMap.get(s.gosalaId) || s.platformBp || cfg.platformBp
-          const effectiveManagerBp = Math.min(activeManagerBp, Math.max(0, BP_TOTAL - platformBp))
-          const liveShares = computeShares(s.grossPaise, s.taxPaise, platformBp, effectiveManagerBp)
-          adminRupees = rupees(liveShares.adminPaise)
-          managerRupees = rupees(liveShares.managerPaise)
-          platformRupees = rupees(liveShares.platformPaise)
-          adminPct = liveShares.adminBp / 100
-          managerPct = liveShares.managerBp / 100
-          platformPct = liveShares.platformBp / 100
-        }
-
-        return serializeSettlement(s, {
-          adminRupees,
-          managerRupees,
-          platformRupees,
-          adminPct,
-          managerPct,
-          platformPct,
+      const settlements = rows.map((s) =>
+        serializeSettlement(s, {
           bookingStatus: byId.get(s.bookingId)?.status ?? null,
           customerName: byId.get(s.bookingId)?.customerName ?? null,
           bookingDate: byId.get(s.bookingId)?.bookingDate ?? null,
-        })
-      })
+        }),
+      )
 
       return ok({ settlements })
     } catch (err) {
@@ -597,7 +555,7 @@ export async function handleWalletRoutes(args: {
       void notifyRole("channel:manager", "GOSALA_MANAGER", "Earnings released", `${released.length} settlement(s) were approved and credited to wallets.`)
     }
     if (failed.length && !released.length) {
-      return fail(409, failed[0]?.error || "Could not approve the selected settlement(s)")
+      return { status: 409, body: { ok: false, error: failed[0]?.error, released, failed } }
     }
     return ok({ released, failed })
   }

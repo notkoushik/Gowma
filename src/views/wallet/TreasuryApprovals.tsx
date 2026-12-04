@@ -23,7 +23,7 @@ import {
   type Treasury,
 } from "../../services/commissionWalletApi"
 
-const tabs: { id: SettlementStatus | "ALL" label: string }[] = [
+const tabs: { id: SettlementStatus | "ALL"; label: string }[] = [
   { id: "READY_FOR_APPROVAL", label: "Ready to approve" },
   { id: "HELD", label: "Waiting (under 2 days)" },
   { id: "REJECTED", label: "Rejected" },
@@ -128,7 +128,7 @@ export default function TreasuryApprovals() {
       if (r.released.length)
         notify(
           `${r.released.length} settlement(s) released to wallets`,
-          "success",
+          "ok",
         )
       if (r.failed.length)
         notify(
@@ -196,7 +196,7 @@ export default function TreasuryApprovals() {
         <Stat
           label="Platform commission"
           value={treasury?.platformRupees ?? 0}
-          hint={`${treasury?.platformPct ?? 10}% of the pre-tax amount`}
+          hint={`Default rate ${treasury?.platformPct ?? 10}% of seva`}
           tone="text-forest"
         />
         <Stat
@@ -476,7 +476,7 @@ export default function TreasuryApprovals() {
                 const r = await walletApi.backfill()
                 notify(
                   `Checked ${r.scanned} paid bookings, added ${r.created} to escrow`,
-                  "success",
+                  "ok",
                 )
                 void load()
               } catch (e: any) {
@@ -555,7 +555,7 @@ export default function TreasuryApprovals() {
                       noteFor.kind === "reject"
                         ? "Settlement rejected"
                         : "Customer refunded",
-                      "success",
+                      "ok",
                     )
                     setNoteFor(null)
                     void load()
@@ -588,6 +588,9 @@ function SplitControls({
   const [view, setView] = useState<SplitPolicyView | null>(null)
   const [plat, setPlat] = useState(String(platformPct))
   const [defMgr, setDefMgr] = useState("")
+  const [gosalaId, setGosalaId] = useState("")
+  const [gosalaManagerPct, setGosalaManagerPct] = useState("")
+  const [savingGosalaPolicy, setSavingGosalaPolicy] = useState(false)
   const [declineNote, setDeclineNote] = useState<Record<string, string>>({})
 
   const load = useCallback(async () => {
@@ -610,7 +613,7 @@ function SplitControls({
     <Panel>
       <PanelHead
         title="Commission and manager share"
-        desc="You fix the platform commission. The Operations Admin proposes the manager share per gaushala and you approve it."
+        desc="Set payout percentages for future bookings or review requests from Operations Admins."
       />
       <div className="px-5 py-4 grid gap-4 sm:grid-cols-2">
         <div>
@@ -618,7 +621,7 @@ function SplitControls({
             className="block text-[12px] text-ink-soft mb-1"
             htmlFor="plat-pct"
           >
-            Platform commission (% of pre-tax amount)
+            Default platform commission (% of seva)
           </label>
           <div className="flex gap-2">
             <input
@@ -634,7 +637,7 @@ function SplitControls({
                   await walletApi.setPlatformPct(Number(plat))
                   notify(
                     "Platform commission updated. It applies to bookings paid from now on.",
-                    "success",
+                    "ok",
                   )
                   void load()
                   onChanged()
@@ -648,7 +651,7 @@ function SplitControls({
             </button>
           </div>
           <p className="text-[11.5px] text-ink-faint mt-1">
-            Tax is separate and is always kept by you in full.
+            Tax is collected in a separate wallet.
           </p>
         </div>
         <div>
@@ -656,7 +659,7 @@ function SplitControls({
             className="block text-[12px] text-ink-soft mb-1"
             htmlFor="def-mgr"
           >
-            Default manager share (%)
+            Default manager share (% of pre-tax amount)
           </label>
           <div className="flex gap-2">
             <input
@@ -670,7 +673,7 @@ function SplitControls({
               onClick={async () => {
                 try {
                   await walletApi.setPolicy("DEFAULT", Number(defMgr))
-                  notify("Default manager share updated", "success")
+                  notify("Default manager share updated", "ok")
                   void load()
                 } catch (e: any) {
                   notify(e.message, "warn")
@@ -686,6 +689,58 @@ function SplitControls({
           </p>
         </div>
       </div>
+
+      <form
+        className="px-5 py-4 border-t border-line flex flex-wrap items-end gap-3"
+        onSubmit={async (event) => {
+          event.preventDefault()
+          setSavingGosalaPolicy(true)
+          try {
+            await walletApi.setPolicy(gosalaId, Number(gosalaManagerPct))
+            notify("Manager share updated for future bookings", "ok")
+            await load()
+            onChanged()
+          } catch (error) {
+            notify(error instanceof Error ? error.message : "Could not save the manager share", "warn")
+          } finally {
+            setSavingGosalaPolicy(false)
+          }
+        }}
+      >
+        <label className="grid gap-1 text-[12px] text-ink-soft">
+          Gaushala
+          <select
+            className={inputCls}
+            value={gosalaId}
+            required
+            onChange={(event) => {
+              const id = event.target.value
+              setGosalaId(id)
+              const policy = view.policies.find((row) => row.gosalaId === id)
+              setGosalaManagerPct(policy ? String(policy.managerPct) : "")
+            }}
+          >
+            <option value="">Choose a gaushala</option>
+            {view.policies.map((row) => <option key={row.gosalaId} value={row.gosalaId}>{row.gosalaName}</option>)}
+          </select>
+        </label>
+        <label className="grid gap-1 text-[12px] text-ink-soft">
+          Manager share (% of pre-tax amount)
+          <input
+            className={`${inputCls} w-28`}
+            type="number"
+            min="0"
+            max="100"
+            step="0.01"
+            required
+            value={gosalaManagerPct}
+            onChange={(event) => setGosalaManagerPct(event.target.value)}
+          />
+        </label>
+        <button disabled={savingGosalaPolicy || !gosalaId} className="bg-forest text-white rounded-sm px-4 py-2 text-[13px] disabled:opacity-50">
+          {savingGosalaPolicy ? "Saving…" : "Save share"}
+        </button>
+      </form>
 
       <div className="border-t border-line">
         <div className="px-5 py-2 text-[11px] uppercase tracking-wider text-ink-faint">
@@ -733,7 +788,7 @@ function SplitControls({
                       k === "approve"
                         ? "Approved. New bookings use it."
                         : "Request declined",
-                      "success",
+                      "ok",
                     )
                     void load()
                   } catch (e: any) {

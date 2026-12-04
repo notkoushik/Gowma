@@ -35,21 +35,11 @@ import {
   MapPin,
   ExternalLink,
   Printer,
-  Percent,
-  Sliders,
 } from "lucide-react"
-import {
-  getAllManagerSharePolicies,
-  saveManagerSharePolicy,
-  simulatePujaSplit,
-  type ManagerSharePolicy,
-} from "../services/walletService"
 import type { RoleId } from "../data/roles"
 import {
   initialProfiles,
   type RoleProfile,
-  type BankAccountDetails,
-  type SettlementSchedule,
 } from "../data/profiles"
 import { useStore, useToast } from "../store/store"
 
@@ -98,21 +88,10 @@ export default function EditProfileModal({
 
   // View vs Edit Mode
   const [isEditing, setIsEditing] = useState(false)
-  const [isAddingBank, setIsAddingBank] = useState(false)
   const [activeTab, setActiveTab] =
-    useState<"credentials" | "banking" | "metrics" | "compliance" | "sharesplit">(
+    useState<"credentials" | "banking" | "metrics" | "compliance">(
       "credentials",
     )
-
-  // Operations Admin - Manager Share Split State
-  const [sharePolicies, setSharePolicies] = useState<ManagerSharePolicy[]>(() =>
-    getAllManagerSharePolicies(),
-  )
-  const [selectedShareManagerEmail, setSelectedShareManagerEmail] =
-    useState<string>("manager1@gomaa.in")
-  const [modalSharePct, setModalSharePct] = useState<number>(25)
-  const [modalBonusPerPuja, setModalBonusPerPuja] = useState<number>(100)
-  const [savingSharePolicy, setSavingSharePolicy] = useState(false)
 
   // Form State - Personal / Official Credentials
   const [name, setName] = useState("")
@@ -128,26 +107,6 @@ export default function EditProfileModal({
   const [dailyCeiling, setDailyCeiling] = useState<number>(2)
   const [restingBuffer, setRestingBuffer] = useState<number>(90)
 
-  // Bank Account State - Strictly dynamic user input
-  const [accountBeneficiary, setAccountBeneficiary] = useState("")
-  const [bankName, setBankName] = useState("")
-  const [branchName, setBranchName] = useState("")
-  const [accountNumber, setAccountNumber] = useState("")
-  const [confirmAccountNumber, setConfirmAccountNumber] = useState("")
-  const [ifscCode, setIfscCode] = useState("")
-  const [upiId, setUpiId] = useState("")
-  const [accountType, setAccountType] = useState<string>("CURRENT_TRUST")
-  const [bankBadgeLabel, setBankBadgeLabel] = useState("Active Direct Credit")
-
-  // Settlement Schedule State
-  const [disbursementCycle, setDisbursementCycle] = useState("")
-  const [disbursementMode, setDisbursementMode] = useState("")
-  const [escrowCustodianPool, setEscrowCustodianPool] = useState("")
-  const [nextScheduledBatch, setNextScheduledBatch] = useState("")
-  const [scheduleBadge, setScheduleBadge] = useState("Weekly Auto-Sweep")
-
-  // Security Toggles
-  const [showAccountNumber, setShowAccountNumber] = useState(false)
   const [copiedField, setCopiedField] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
@@ -182,138 +141,8 @@ export default function EditProfileModal({
         setRestingBuffer(profile.managerData.restingBufferMin || 90)
       }
 
-      // Bank Details - User provided
-      const bank = profile.bankDetails
-      if (bank && bank.accountNumber) {
-        setAccountBeneficiary(bank.accountBeneficiary || "")
-        setBankName(bank.bankName || "")
-        setBranchName(bank.branchName || "")
-        setAccountNumber(bank.accountNumber || "")
-        setConfirmAccountNumber(bank.accountNumber || "")
-        setIfscCode(bank.ifscCode || "")
-        setUpiId(bank.upiId || "")
-        setAccountType(bank.accountType || "CURRENT_TRUST")
-        setBankBadgeLabel(bank.badgeLabel || "Active Direct Credit")
-      } else {
-        setAccountBeneficiary("")
-        setBankName("")
-        setBranchName("")
-        setAccountNumber("")
-        setConfirmAccountNumber("")
-        setIfscCode("")
-        setUpiId("")
-        setAccountType(
-          selectedRole === "super_admin"
-            ? "NODAL_ESCROW"
-            : selectedRole === "admin"
-              ? "SALARY"
-              : "CURRENT_TRUST",
-        )
-        setBankBadgeLabel(
-          selectedRole === "super_admin"
-            ? "Sovereign Nodal Escrow"
-            : selectedRole === "admin"
-              ? "Operational Reimbursement"
-              : "Direct Gaushala Payout",
-        )
-      }
-
-      // Settlement Schedule
-      const sched = profile.settlementSchedule
-      if (sched) {
-        setDisbursementCycle(sched.disbursementCycle || "")
-        setDisbursementMode(sched.disbursementMode || "")
-        setEscrowCustodianPool(sched.escrowCustodianPool || "")
-        setNextScheduledBatch(sched.nextScheduledBatch || "")
-        setScheduleBadge(sched.badgeLabel || "Automated Sweep")
-      } else {
-        if (selectedRole === "manager") {
-          setDisbursementCycle("Every Sunday at 23:59 IST")
-          setDisbursementMode("Direct RBI NEFT / Instant IMPS")
-          setEscrowCustodianPool("ICICI Nodal Trust Escrow")
-          setNextScheduledBatch("Upcoming Sunday Midnight")
-          setScheduleBadge("Weekly Auto-Sweep")
-        } else if (selectedRole === "admin") {
-          setDisbursementCycle("Bi-Weekly on 1st & 16th of Month")
-          setDisbursementMode("Direct Corporate ACH / Instant NEFT")
-          setEscrowCustodianPool("GOMAA Regional Operations Float Escrow")
-          setNextScheduledBatch("16th Oct 00:00 IST")
-          setScheduleBadge("Bi-Weekly Expense Sweep")
-        } else if (selectedRole === "super_admin") {
-          setDisbursementCycle("Continuous Real-Time Platform Sweep (T+1)")
-          setDisbursementMode("Automated RBI RTGS & Escrow Nodal Routing")
-          setEscrowCustodianPool("ICICI Nodal Trust Escrow & Central Reserve")
-          setNextScheduledBatch("Continuous Real-Time Batch Engine")
-          setScheduleBadge("Continuous T+1 Auto-Sweep")
-        }
-      }
     }
   }, [profile, selectedRole, isOpen])
-
-  // Active Manager Policy for Operations Admin Governance
-  const activePolicy = useMemo(() => {
-    const found = sharePolicies.find(
-      (p) =>
-        p.managerEmail.toLowerCase() ===
-        selectedShareManagerEmail.toLowerCase(),
-    )
-    if (found) return found
-    return (
-      sharePolicies[0] || {
-        managerId: "GMA-MGR-0001",
-        managerEmail: selectedShareManagerEmail || "manager@gomaa.in",
-        managerName: "Gaushala Manager",
-        gosalaName: "Governed Gaushala",
-        managerSharePct: 25,
-        gosalaCorpusPct: 75,
-        bonusPerPuja: 100,
-        lastUpdated: new Date().toISOString(),
-        updatedBy: "Operations Admin",
-      }
-    )
-  }, [sharePolicies, selectedShareManagerEmail])
-
-  useEffect(() => {
-    if (activePolicy) {
-      setModalSharePct(activePolicy.managerSharePct)
-      setModalBonusPerPuja(activePolicy.bonusPerPuja || 0)
-    }
-  }, [activePolicy])
-
-  const modalSimulation = useMemo(() => {
-    return simulatePujaSplit(
-      4000,
-      pricingConfig?.commissionPct || 20,
-      modalSharePct,
-      modalBonusPerPuja,
-    )
-  }, [pricingConfig, modalSharePct, modalBonusPerPuja])
-
-  const handleSaveSharePolicyModal = () => {
-    setSavingSharePolicy(true)
-    setTimeout(() => {
-      try {
-        const updated: ManagerSharePolicy = {
-          ...activePolicy,
-          managerSharePct: modalSharePct,
-          gosalaCorpusPct: 100 - modalSharePct,
-          bonusPerPuja: modalBonusPerPuja,
-          lastUpdated: new Date().toISOString(),
-          updatedBy: `${name || "Operations Admin"} (${(profile as any)?.uniqueId || "GMA-OPS-0101"})`,
-        }
-        saveManagerSharePolicy(updated)
-        setSharePolicies(getAllManagerSharePolicies())
-        notify(
-          `Updated share split for ${activePolicy.managerName} to ${modalSharePct}% Manager / ${100 - modalSharePct}% Sanctuary Corpus!`,
-          "ok",
-        )
-      } catch (err: any) {
-        notify(`Failed to save policy: ${err?.message}`, "danger")
-      } finally {
-        setSavingSharePolicy(false)
-      }
-    }, 400)
-  }
 
   const handleCopy = (text: string, label: string) => {
     if (navigator?.clipboard) {
@@ -323,30 +152,6 @@ export default function EditProfileModal({
       setTimeout(() => setCopiedField(null), 2500)
     }
   }
-
-  // Check if bank details are added
-  const hasLinkedBank = Boolean(
-    profile?.bankDetails?.accountNumber &&
-      profile?.bankDetails?.accountNumber.trim().length > 0,
-  )
-
-  // Validate Bank Form
-  const isBankFormValid = useMemo(() => {
-    if (!accountBeneficiary.trim()) return false
-    if (!bankName.trim()) return false
-    if (!branchName.trim()) return false
-    if (!accountNumber.trim() || accountNumber.trim().length < 8) return false
-    if (accountNumber !== confirmAccountNumber) return false
-    if (!ifscCode.trim() || ifscCode.trim().length !== 11) return false
-    return true
-  }, [
-    accountBeneficiary,
-    bankName,
-    branchName,
-    accountNumber,
-    confirmAccountNumber,
-    ifscCode,
-  ])
 
   // Role-specific dynamic live metrics computed from store
   const roleMetrics = useMemo(() => {
@@ -421,8 +226,8 @@ export default function EditProfileModal({
         },
         metric3: {
           label: "Platform Commission Base",
-          value: `${pricingConfig?.commissionPct || 20}%`,
-          sub: `${100 - (pricingConfig?.commissionPct || 20)}/${pricingConfig?.commissionPct || 20} Trust Split Protocol`,
+          value: `${pricingConfig?.commissionPct ?? 10}%`,
+          sub: "Default platform commission",
         },
         metric4: {
           label: "Treasury Authority",
@@ -495,59 +300,7 @@ export default function EditProfileModal({
     setSaving(true)
 
     try {
-      let bankPayload: BankAccountDetails | undefined = undefined
-
-      if (accountNumber.trim()) {
-        if (accountNumber !== confirmAccountNumber) {
-          notify("Account number and confirmation do not match!", "danger")
-          setSaving(false)
-          return
-        }
-
-        const ifscNormalized = ifscCode.toUpperCase().trim()
-        if (ifscNormalized.length !== 11) {
-          notify(
-            "IFSC Code must be exactly 11 characters (e.g. HDFC0001824)",
-            "danger",
-          )
-          setSaving(false)
-          return
-        }
-
-        bankPayload = {
-          accountBeneficiary: accountBeneficiary.trim(),
-          bankName: bankName.trim(),
-          branchName: branchName.trim(),
-          accountNumber: accountNumber.trim(),
-          ifscCode: ifscNormalized,
-          accountType: accountType as any,
-          verificationStatus: "VERIFIED",
-          badgeLabel: bankBadgeLabel || "Verified Direct Account",
-          upiId: upiId.trim() || undefined,
-          lastVerifiedAt: new Date().toLocaleDateString("en-IN", {
-            day: "2-digit",
-            month: "short",
-            year: "numeric",
-          }),
-        }
-      }
-
-      const updates: Partial<RoleProfile> = {
-        name,
-        phone,
-        email,
-        bankDetails: bankPayload,
-        settlementSchedule: {
-          disbursementCycle: disbursementCycle.trim() || "Weekly on Sunday",
-          disbursementMode:
-            disbursementMode.trim() || "Direct RBI NEFT / Instant IMPS",
-          escrowCustodianPool:
-            escrowCustodianPool.trim() || "Central Nodal Trust Escrow",
-          nextScheduledBatch:
-            nextScheduledBatch.trim() || "Upcoming Scheduled Cycle",
-          badgeLabel: scheduleBadge || "Automated Sweep",
-        },
-      }
+      const updates: Partial<RoleProfile> = { name, phone }
 
       if (selectedRole === "manager") {
         updates.managerData = {
@@ -571,10 +324,8 @@ export default function EditProfileModal({
         }
       }
 
-      await updateProfile(selectedRole, updates)
+      if (!await updateProfile(selectedRole, updates)) return
       setIsEditing(false)
-      setIsAddingBank(false)
-      notify(`Saved official profile and secure credentials for ${name}`, "ok")
     } catch (err: any) {
       notify(
         `Failed to update profile: ${err?.message || "Unknown error"}`,
@@ -585,36 +336,6 @@ export default function EditProfileModal({
     }
   }
 
-  const handleUnlinkBankAccount = async () => {
-    if (
-      !window.confirm(
-        "Are you sure you want to remove this linked bank account? You will need to re-enter bank details for automatic payouts.",
-      )
-    ) {
-      return
-    }
-
-    try {
-      setSaving(true)
-      await updateProfile(selectedRole, { bankDetails: undefined })
-      setAccountBeneficiary("")
-      setBankName("")
-      setBranchName("")
-      setAccountNumber("")
-      setConfirmAccountNumber("")
-      setIfscCode("")
-      setUpiId("")
-      setIsEditing(false)
-      setIsAddingBank(false)
-      notify("Bank account successfully unlinked from profile", "info")
-    } catch (err: any) {
-      notify(`Failed to unlink bank account: ${err?.message}`, "danger")
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  // Role styling & theme metadata
   const roleTheme = {
     super_admin: {
       badge: "Sovereign Captain · Chief Treasury Officer",
@@ -624,8 +345,6 @@ export default function EditProfileModal({
       icon: Crown,
       accountHeader: "CENTRAL NODAL ESCROW & TREASURY CUSTODY ACCOUNT",
       scheduleHeader: "CONTINUOUS PLATFORM SETTLEMENT SCHEDULE",
-      bankContextNote:
-        "Central platform nodal escrow account for collecting devotee funds and routing net shares.",
     },
     admin: {
       badge: "Operations Admin · Regional Logistics Hub",
@@ -635,8 +354,6 @@ export default function EditProfileModal({
       icon: ShieldCheck,
       accountHeader: "REGIONAL OPERATIONS DISBURSEMENT & EXPENSE ACCOUNT",
       scheduleHeader: "OPERATIONAL DISBURSEMENT SCHEDULE",
-      bankContextNote:
-        "Account for regional operational floats, logistics vendor payouts, and administrative reimbursements.",
     },
     manager: {
       badge: "Gosala Manager · Sacred Welfare Trustee",
@@ -646,8 +363,6 @@ export default function EditProfileModal({
       icon: Building2,
       accountHeader: "GAUSHALA CHARITABLE TRUST BANK ACCOUNT",
       scheduleHeader: "AUTOMATED GAUSHALA SETTLEMENT SCHEDULE",
-      bankContextNote:
-        "Official charitable trust bank account where the 80% net booking proceeds and seva donations are directly disbursed.",
     },
     customer: {
       badge: "Verified Devotee Patron",
@@ -657,8 +372,6 @@ export default function EditProfileModal({
       icon: User,
       accountHeader: "DEVOTEE REFUND & ESCROW RETURN ACCOUNT",
       scheduleHeader: "DIRECT DEVOTEE SETTLEMENT POLICY",
-      bankContextNote:
-        "Personal account for instant refunds in case of ceremony rescheduling or cancellation.",
     },
     driver: {
       badge: "Verified Transit Cattle Logistics Partner",
@@ -668,32 +381,10 @@ export default function EditProfileModal({
       icon: Briefcase,
       accountHeader: "DRIVER TRANSIT REIMBURSEMENT ACCOUNT",
       scheduleHeader: "WEEKLY TRANSIT SETTLEMENT SCHEDULE",
-      bankContextNote:
-        "Personal or commercial vehicle account for 100% transport fare pass-through disbursements.",
     },
   }[selectedRole]
 
   const RoleIcon = roleTheme.icon
-
-  // Formatted masked account number (e.g. "•••• •••• •••• 4829")
-  const maskedAccountNumber = useMemo(() => {
-    const raw = profile?.bankDetails?.accountNumber || accountNumber
-    if (!raw) return "•••• •••• ••••"
-    if (showAccountNumber) return raw
-    const lastFour = raw.slice(-4)
-    return `•••• •••• •••• ${lastFour}`
-  }, [profile?.bankDetails?.accountNumber, accountNumber, showAccountNumber])
-
-  const popularBanks = [
-    "HDFC Bank Ltd",
-    "State Bank of India",
-    "ICICI Bank Ltd",
-    "Bank of Baroda",
-    "Axis Bank Ltd",
-    "Punjab National Bank",
-    "Canara Bank",
-    "Kotak Mahindra Bank",
-  ]
 
   if (!isOpen) return null
 
@@ -800,12 +491,11 @@ export default function EditProfileModal({
 
             {/* Quick Action Button */}
             <div className="flex items-center gap-3 self-start md:self-auto shrink-0">
-              {isEditing || isAddingBank ? (
+              {isEditing ? (
                 <button
                   type="button"
                   onClick={() => {
                     setIsEditing(false)
-                    setIsAddingBank(false)
                   }}
                   className="px-5 py-2.5 rounded-lg bg-white/20 hover:bg-white/30 text-white text-[13px] font-semibold backdrop-blur-md transition cursor-pointer border border-white/25"
                 >
@@ -887,15 +577,6 @@ export default function EditProfileModal({
               label: "Bank Account & Settlement Dossier",
               icon: Landmark,
             },
-            ...(selectedRole === "admin" || selectedRole === "super_admin"
-              ? [
-                  {
-                    id: "sharesplit" as const,
-                    label: "Manager Share Split",
-                    icon: Percent,
-                  },
-                ]
-              : []),
             {
               id: "metrics" as const,
               label: "Role Ledger & Welfare Matrix",
@@ -985,7 +666,7 @@ export default function EditProfileModal({
                     <input
                       type="email"
                       value={email}
-                      onChange={(e) => setEmail(e.target.value)}
+                      readOnly
                       required
                       className="w-full px-4 py-2.5 text-[14px] rounded-lg border border-line bg-paper text-ink focus:outline-none focus:ring-2 focus:ring-forest"
                       placeholder="email@gomaa.in"
@@ -1282,856 +963,13 @@ export default function EditProfileModal({
         )}
 
         {/* ========================================================================= */}
-        {/* TAB 2: BANK ACCOUNT & SETTLEMENT DOSSIER                                   */}
-        {/* ========================================================================= */}
         {activeTab === "banking" && (
-          <div className="space-y-6">
-            {/* RBAC Privacy Header */}
-            <div className="p-4 rounded-xl border border-emerald-300 bg-emerald-50/70 text-emerald-950 flex items-start gap-3.5">
-              <ShieldCheck
-                size={22}
-                className="text-emerald-700 mt-0.5 shrink-0"
-              />
-              <div className="space-y-1">
-                <div className="font-bold text-[14px]">
-                  Role-Protected Direct Bank Vault (Zero Super-Admin Peeking)
-                </div>
-                <div className="text-[12.5px] leading-relaxed text-emerald-900">
-                  {roleTheme.bankContextNote}
-                  <span className="block mt-1 font-medium text-emerald-800">
-                    🔒 Confidentiality Notice: Bank account numbers and IFSC
-                    details entered here are restricted solely to this
-                    authenticated profile. Super Admin cannot inspect or tamper
-                    with your external charity or operational accounts.
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Form Mode (Add or Edit Bank Account) */}
-            {isAddingBank || (isEditing && activeTab === "banking") ? (
-              <form
-                onSubmit={handleSave}
-                className="bg-card border border-line rounded-xl p-6 sm:p-8 space-y-6 shadow-xs"
-              >
-                <div className="flex items-center justify-between border-b border-line pb-4">
-                  <div className="flex items-center gap-2.5">
-                    <Landmark size={22} className="text-forest" />
-                    <div>
-                      <h3 className="font-serif text-[18px] font-bold text-ink">
-                        {hasLinkedBank
-                          ? "Update Bank Account Details"
-                          : "Connect Official Bank Account"}
-                      </h3>
-                      <p className="text-[12px] text-ink-soft">
-                        Enter valid IFSC and bank details for direct automated
-                        payouts.
-                      </p>
-                    </div>
-                  </div>
-                  <span className="text-[11px] font-mono text-emerald-800 bg-emerald-100 border border-emerald-300 px-3 py-1 rounded-full">
-                    Direct RBI NEFT / IMPS Setup
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-                  <div className="sm:col-span-2 lg:col-span-3">
-                    <label className="block text-[12.5px] font-semibold text-ink mb-1.5">
-                      Account Holder / Beneficiary Name *
-                    </label>
-                    <input
-                      type="text"
-                      value={accountBeneficiary}
-                      onChange={(e) => setAccountBeneficiary(e.target.value)}
-                      required
-                      placeholder={
-                        selectedRole === "manager"
-                          ? "e.g. Shri Krishna Gaushala Charitable Trust"
-                          : "e.g. Full Legal Account Name"
-                      }
-                      className="w-full px-4 py-2.5 text-[14px] rounded-lg border border-line bg-paper text-ink focus:outline-none focus:ring-2 focus:ring-forest"
-                    />
-                    <p className="text-[11.5px] text-ink-faint mt-1">
-                      Must match the official title on bank passbook or charity
-                      trust deed.
-                    </p>
-                  </div>
-
-                  <div>
-                    <label className="block text-[12.5px] font-semibold text-ink mb-1.5">
-                      Bank Name *
-                    </label>
-                    <input
-                      type="text"
-                      value={bankName}
-                      onChange={(e) => setBankName(e.target.value)}
-                      required
-                      placeholder="e.g. HDFC Bank Ltd"
-                      className="w-full px-4 py-2.5 text-[14px] rounded-lg border border-line bg-paper text-ink focus:outline-none focus:ring-2 focus:ring-forest"
-                    />
-                    {/* Quick bank pills */}
-                    <div className="flex flex-wrap gap-1.5 mt-2">
-                      {popularBanks.slice(0, 4).map((b) => (
-                        <button
-                          key={b}
-                          type="button"
-                          onClick={() => setBankName(b)}
-                          className="text-[11px] px-2.5 py-0.5 rounded bg-paper border border-line hover:bg-paper-deep text-ink-soft hover:text-ink cursor-pointer"
-                        >
-                          {b.replace(" Ltd", "")}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-[12.5px] font-semibold text-ink mb-1.5">
-                      Branch Name &amp; City *
-                    </label>
-                    <input
-                      type="text"
-                      value={branchName}
-                      onChange={(e) => setBranchName(e.target.value)}
-                      required
-                      placeholder="e.g. Gachibowli Branch, Hyderabad"
-                      className="w-full px-4 py-2.5 text-[14px] rounded-lg border border-line bg-paper text-ink focus:outline-none focus:ring-2 focus:ring-forest"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[12.5px] font-semibold text-ink mb-1.5">
-                      Bank Account Number *
-                    </label>
-                    <div className="relative">
-                      <input
-                        type={showAccountNumber ? "text" : "password"}
-                        value={accountNumber}
-                        onChange={(e) =>
-                          setAccountNumber(e.target.value.replace(/\s+/g, ""))
-                        }
-                        required
-                        placeholder="Enter full account number"
-                        className="w-full px-4 py-2.5 pr-10 text-[14px] font-mono rounded-lg border border-line bg-paper text-ink focus:outline-none focus:ring-2 focus:ring-forest"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowAccountNumber(!showAccountNumber)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink cursor-pointer"
-                      >
-                        {showAccountNumber ? (
-                          <EyeOff size={16} />
-                        ) : (
-                          <Eye size={16} />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-[12.5px] font-semibold text-ink mb-1.5">
-                      Confirm Bank Account Number *
-                    </label>
-                    <input
-                      type={showAccountNumber ? "text" : "password"}
-                      value={confirmAccountNumber}
-                      onChange={(e) =>
-                        setConfirmAccountNumber(
-                          e.target.value.replace(/\s+/g, ""),
-                        )
-                      }
-                      required
-                      placeholder="Re-enter to verify"
-                      className={`w-full px-4 py-2.5 text-[14px] font-mono rounded-lg border bg-paper text-ink focus:outline-none focus:ring-2 focus:ring-forest ${
-                        confirmAccountNumber &&
-                        confirmAccountNumber !== accountNumber
-                          ? "border-red-500 ring-1 ring-red-500"
-                          : confirmAccountNumber &&
-                              confirmAccountNumber === accountNumber
-                            ? "border-emerald-500 ring-1 ring-emerald-500"
-                            : "border-line"
-                      }`}
-                    />
-                    {confirmAccountNumber && (
-                      <div className="mt-1 text-[11.5px] flex items-center gap-1 font-mono">
-                        {confirmAccountNumber === accountNumber ? (
-                          <span className="text-emerald-700 flex items-center gap-1">
-                            <Check size={13} /> Numbers match securely
-                          </span>
-                        ) : (
-                          <span className="text-red-600 flex items-center gap-1">
-                            <AlertCircle size={13} /> Numbers do not match
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  <div>
-                    <label className="block text-[12.5px] font-semibold text-ink mb-1.5">
-                      IFSC Code (11 alphanumeric characters) *
-                    </label>
-                    <input
-                      type="text"
-                      value={ifscCode}
-                      maxLength={11}
-                      onChange={(e) =>
-                        setIfscCode(
-                          e.target.value
-                            .toUpperCase()
-                            .replace(/[^A-Z0-9]/g, ""),
-                        )
-                      }
-                      required
-                      placeholder="e.g. HDFC0001824"
-                      className="w-full px-4 py-2.5 text-[14px] font-mono uppercase rounded-lg border border-line bg-paper text-ink focus:outline-none focus:ring-2 focus:ring-forest"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[12.5px] font-semibold text-ink mb-1.5">
-                      Account Type
-                    </label>
-                    <select
-                      value={accountType}
-                      onChange={(e) => setAccountType(e.target.value)}
-                      className="w-full px-4 py-2.5 text-[14px] rounded-lg border border-line bg-paper text-ink focus:outline-none focus:ring-2 focus:ring-forest"
-                    >
-                      <option value="CURRENT_TRUST">
-                        Current / Trust Charity Account
-                      </option>
-                      <option value="SAVINGS">Savings Account</option>
-                      <option value="SALARY">Corporate Salary Account</option>
-                      <option value="NODAL_ESCROW">
-                        Central Nodal Escrow Account
-                      </option>
-                    </select>
-                  </div>
-
-                  <div className="sm:col-span-2 lg:col-span-3">
-                    <label className="block text-[12.5px] font-semibold text-ink mb-1.5">
-                      UPI VPA / ID (Optional for Instant Verification)
-                    </label>
-                    <input
-                      type="text"
-                      value={upiId}
-                      onChange={(e) => setUpiId(e.target.value.trim())}
-                      placeholder="e.g. gaushala.trust@okhdfcbank"
-                      className="w-full px-4 py-2.5 text-[14px] font-mono rounded-lg border border-line bg-paper text-ink focus:outline-none focus:ring-2 focus:ring-forest"
-                    />
-                  </div>
-                </div>
-
-                {/* Settlement Schedule Settings */}
-                <div className="pt-6 border-t border-line space-y-4">
-                  <h4 className="text-[14px] font-semibold text-ink flex items-center gap-2">
-                    <Clock size={16} className="text-forest" />
-                    <span>Automated Settlement Schedule Preferences</span>
-                  </h4>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-[12px] font-medium text-ink-soft mb-1">
-                        Disbursement Cycle
-                      </label>
-                      <input
-                        type="text"
-                        value={disbursementCycle}
-                        onChange={(e) => setDisbursementCycle(e.target.value)}
-                        placeholder="e.g. Every Sunday at 23:59 IST"
-                        className="w-full px-4 py-2 text-[13.5px] rounded-lg border border-line bg-paper text-ink"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[12px] font-medium text-ink-soft mb-1">
-                        Disbursement Mode
-                      </label>
-                      <input
-                        type="text"
-                        value={disbursementMode}
-                        onChange={(e) => setDisbursementMode(e.target.value)}
-                        placeholder="e.g. Direct RBI NEFT / Instant IMPS"
-                        className="w-full px-4 py-2 text-[13.5px] rounded-lg border border-line bg-paper text-ink"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="pt-6 flex items-center justify-between gap-4 border-t border-line">
-                  <div>
-                    {hasLinkedBank && (
-                      <button
-                        type="button"
-                        onClick={handleUnlinkBankAccount}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-[13px] text-red-600 hover:text-red-700 hover:bg-red-50 rounded-lg transition cursor-pointer"
-                      >
-                        <Trash2 size={14} />
-                        <span>Unlink This Account</span>
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsAddingBank(false)
-                        setIsEditing(false)
-                      }}
-                      className="px-5 py-2.5 text-[13px] rounded-lg border border-line text-ink hover:bg-paper-deep transition cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={saving || !isBankFormValid}
-                      className="inline-flex items-center gap-2 px-6 py-2.5 text-[13.5px] font-semibold rounded-lg bg-forest hover:bg-forest-deep text-white transition shadow-sm cursor-pointer disabled:opacity-50"
-                    >
-                      <Save size={15} />
-                      <span>
-                        {saving
-                          ? "Encrypting & Saving..."
-                          : "Save & Verify Bank Account"}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-              </form>
-            ) : hasLinkedBank ? (
-              /* Verified Bank Account Display Card */
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                <div className="lg:col-span-2 space-y-6">
-                  <div className="bg-card border border-line rounded-xl p-6 sm:p-8 shadow-xs space-y-6">
-                    <div className="flex items-center justify-between border-b border-line pb-4">
-                      <div className="flex items-center gap-3">
-                        <div className="w-12 h-12 rounded-xl bg-emerald-100 border border-emerald-300 text-emerald-800 flex items-center justify-center">
-                          <Landmark size={24} />
-                        </div>
-                        <div>
-                          <div className="text-[17px] font-bold text-ink">
-                            {profile?.bankDetails?.bankName}
-                          </div>
-                          <div className="text-[12.5px] text-ink-soft">
-                            {profile?.bankDetails?.branchName}
-                          </div>
-                        </div>
-                      </div>
-
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[12px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                        <CheckCircle2 size={14} /> Direct Payout Active
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-                      <div className="p-4 rounded-lg bg-paper border border-line space-y-1">
-                        <div className="text-[11px] font-mono text-ink-faint uppercase">
-                          Account Holder / Beneficiary
-                        </div>
-                        <div className="text-[15px] font-semibold text-ink">
-                          {profile?.bankDetails?.accountBeneficiary}
-                        </div>
-                      </div>
-
-                      <div className="p-4 rounded-lg bg-paper border border-line space-y-1">
-                        <div className="text-[11px] font-mono text-ink-faint uppercase">
-                          Bank Account Number
-                        </div>
-                        <div className="flex items-center justify-between mt-0.5">
-                          <span className="text-[16px] font-mono font-bold text-ink tracking-wider">
-                            {maskedAccountNumber}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setShowAccountNumber(!showAccountNumber)
-                            }
-                            className="p-1.5 rounded-md text-ink-faint hover:text-ink hover:bg-paper-deep transition cursor-pointer"
-                            title={
-                              showAccountNumber
-                                ? "Mask account number"
-                                : "Reveal account number"
-                            }
-                          >
-                            {showAccountNumber ? (
-                              <EyeOff size={16} />
-                            ) : (
-                              <Eye size={16} />
-                            )}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="p-4 rounded-lg bg-paper border border-line space-y-1">
-                        <div className="text-[11px] font-mono text-ink-faint uppercase">
-                          IFSC Code
-                        </div>
-                        <div className="flex items-center justify-between mt-0.5">
-                          <span className="text-[15px] font-mono font-bold text-ink">
-                            {profile?.bankDetails?.ifscCode}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleCopy(
-                                profile?.bankDetails?.ifscCode || "",
-                                "IFSC Code",
-                              )
-                            }
-                            className="p-1.5 rounded-md text-ink-faint hover:text-ink hover:bg-paper-deep transition cursor-pointer"
-                          >
-                            {copiedField === "IFSC Code" ? (
-                              <Check size={14} className="text-emerald-600" />
-                            ) : (
-                              <Copy size={14} />
-                            )}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="p-4 rounded-lg bg-paper border border-line space-y-1">
-                        <div className="text-[11px] font-mono text-ink-faint uppercase">
-                          Account Type
-                        </div>
-                        <div className="text-[14.5px] font-medium text-ink">
-                          {profile?.bankDetails?.accountType === "CURRENT_TRUST"
-                            ? "Current / Charity Trust Account"
-                            : profile?.bankDetails?.accountType === "SALARY"
-                              ? "Operational Salary Account"
-                              : profile?.bankDetails?.accountType ===
-                                  "NODAL_ESCROW"
-                                ? "Central Nodal Escrow Pool"
-                                : "Savings Account"}
-                        </div>
-                      </div>
-
-                      {profile?.bankDetails?.upiId && (
-                        <div className="sm:col-span-2 p-4 rounded-lg bg-paper border border-line space-y-1">
-                          <div className="text-[11px] font-mono text-ink-faint uppercase">
-                            Direct UPI VPA ID
-                          </div>
-                          <div className="flex items-center justify-between mt-0.5">
-                            <span className="text-[15px] font-mono text-forest font-semibold">
-                              {profile?.bankDetails?.upiId}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleCopy(
-                                  profile?.bankDetails?.upiId || "",
-                                  "UPI ID",
-                                )
-                              }
-                              className="p-1.5 rounded-md text-ink-faint hover:text-ink hover:bg-paper-deep transition cursor-pointer"
-                            >
-                              {copiedField === "UPI ID" ? (
-                                <Check size={14} className="text-emerald-600" />
-                              ) : (
-                                <Copy size={14} />
-                              )}
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="pt-4 border-t border-line flex items-center justify-between">
-                      <div className="text-[11.5px] text-ink-faint font-mono">
-                        Last Verified:{" "}
-                        {profile?.bankDetails?.lastVerifiedAt || "Live"}
-                      </div>
-                      <div className="flex items-center gap-3">
-                        <button
-                          type="button"
-                          onClick={() => setIsAddingBank(true)}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-semibold rounded-lg border border-line bg-paper hover:bg-paper-deep text-ink transition cursor-pointer"
-                        >
-                          <Edit3 size={14} />
-                          <span>Update Bank Details</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleUnlinkBankAccount}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 text-[13px] text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
-                        >
-                          <Trash2 size={14} />
-                          <span>Unlink</span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Right Column: Settlement Schedule */}
-                <div className="space-y-6">
-                  <div className="bg-card border border-line rounded-xl p-6 shadow-xs space-y-4">
-                    <div className="flex items-center justify-between">
-                      <h4 className="font-serif text-[16px] font-bold text-ink flex items-center gap-2">
-                        <Clock size={18} className="text-forest" />
-                        <span>Disbursement Schedule</span>
-                      </h4>
-                      <span className="text-[11px] font-mono font-medium px-2.5 py-0.5 rounded bg-paper border border-line text-ink-soft">
-                        {profile?.settlementSchedule?.badgeLabel ||
-                          "Auto-Sweep"}
-                      </span>
-                    </div>
-
-                    <div className="space-y-3.5 text-[13px]">
-                      <div className="p-3.5 rounded-lg bg-paper border border-line space-y-1">
-                        <div className="text-[11px] font-mono text-ink-faint uppercase">
-                          Disbursement Cycle
-                        </div>
-                        <div className="font-bold text-ink">
-                          {profile?.settlementSchedule?.disbursementCycle ||
-                            "Weekly on Sunday Midnight"}
-                        </div>
-                      </div>
-
-                      <div className="p-3.5 rounded-lg bg-paper border border-line space-y-1">
-                        <div className="text-[11px] font-mono text-ink-faint uppercase">
-                          Disbursement Protocol
-                        </div>
-                        <div className="font-bold text-ink">
-                          {profile?.settlementSchedule?.disbursementMode ||
-                            "Direct RBI NEFT / Instant IMPS"}
-                        </div>
-                      </div>
-
-                      <div className="p-3.5 rounded-lg bg-paper border border-line space-y-1">
-                        <div className="text-[11px] font-mono text-ink-faint uppercase">
-                          Nodal Escrow Pool
-                        </div>
-                        <div className="font-bold text-ink">
-                          {profile?.settlementSchedule?.escrowCustodianPool ||
-                            "ICICI Nodal Trust Escrow"}
-                        </div>
-                      </div>
-
-                      <div className="p-3.5 rounded-lg bg-paper border border-line space-y-1">
-                        <div className="text-[11px] font-mono text-ink-faint uppercase">
-                          Next Scheduled Batch
-                        </div>
-                        <div className="font-bold text-forest">
-                          {profile?.settlementSchedule?.nextScheduledBatch ||
-                            "Upcoming Batch Engine"}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              /* Empty State: No Bank Account Added */
-              <div className="text-center py-16 px-6 border-2 border-dashed border-line rounded-xl bg-card/40 max-w-2xl mx-auto space-y-5 shadow-xs">
-                <div className="w-20 h-20 rounded-2xl bg-paper border border-line text-forest flex items-center justify-center mx-auto shadow-sm">
-                  <Landmark size={36} />
-                </div>
-                <div className="space-y-2">
-                  <h3 className="font-serif text-[20px] font-bold text-ink">
-                    No Official Bank Account Linked Yet
-                  </h3>
-                  <p className="text-[13.5px] text-ink-soft leading-relaxed max-w-lg mx-auto">
-                    Connect your verified charity trust or operational bank
-                    account to receive direct ceremonial payout credits,
-                    automated RBI NEFT disbursements, and transparent ledger
-                    sweeps.
-                  </p>
-                </div>
-
-                <div className="pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setIsAddingBank(true)}
-                    className="inline-flex items-center gap-2 px-7 py-3 rounded-xl bg-forest hover:bg-forest-deep text-white font-bold text-[14px] transition shadow-md cursor-pointer hover:scale-[1.02] active:scale-[0.98]"
-                  >
-                    <PlusCircle size={18} />
-                    <span>+ Link Official Bank Account</span>
-                  </button>
-                </div>
-
-                <div className="pt-6 border-t border-line/60 flex items-center justify-center gap-6 text-[12px] text-ink-faint">
-                  <span className="flex items-center gap-1.5">
-                    <Lock size={14} className="text-emerald-700" /> 256-Bit
-                    Encrypted
-                  </span>
-                  <span>•</span>
-                  <span className="flex items-center gap-1.5">
-                    <ShieldCheck size={14} className="text-emerald-700" /> Zero
-                    Super-Admin Peeking
-                  </span>
-                </div>
-              </div>
-            )}
+          <div className="bg-card border border-line rounded-xl p-6">
+            <h3 className="font-serif text-[18px] font-semibold text-ink">Payout accounts</h3>
+            <p className="mt-2 text-[13px] text-ink-soft">Manage payout accounts and withdrawals from your wallet.</p>
           </div>
         )}
 
-        {/* ========================================================================= */}
-        {/* TAB: MANAGER SHARE SPLIT GOVERNANCE (OPERATIONS ADMIN ONLY)               */}
-        {/* ========================================================================= */}
-        {activeTab === "sharesplit" &&
-          (selectedRole === "admin" || selectedRole === "super_admin") && (
-            <div className="space-y-6">
-              <div className="bg-card border border-line rounded-xl p-6 sm:p-8 shadow-xs space-y-6">
-                {/* Header */}
-                <div className="border-b border-line pb-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-                  <div>
-                    <h3 className="font-serif text-[19px] font-bold text-ink flex items-center gap-2">
-                      <Percent size={20} className="text-forest" />
-                      <span>Manager Share Split Governance</span>
-                    </h3>
-                    <p className="text-[12.5px] text-ink-soft mt-0.5">
-                      As Operations Admin, set the custodian percentage split
-                      and puja bonus for Gaushala managers under your regional
-                      jurisdiction.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-[11px] bg-sky-100 text-sky-900 border border-sky-300 px-3 py-1 rounded-full font-bold">
-                      Operations Admin Authority
-                    </span>
-                  </div>
-                </div>
-
-                {/* Manager Selector */}
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-paper rounded-xl border border-line">
-                  <div className="space-y-0.5">
-                    <label className="text-[12px] font-semibold text-ink uppercase tracking-wider font-mono">
-                      Select Governed Manager:
-                    </label>
-                    <div className="text-[12px] text-ink-soft">
-                      Choose which Gaushala shed custodian's policy to view or
-                      adjust
-                    </div>
-                  </div>
-                  <select
-                    value={selectedShareManagerEmail}
-                    onChange={(e) =>
-                      setSelectedShareManagerEmail(e.target.value)
-                    }
-                    className="px-4 py-2.5 rounded-lg bg-card border border-line text-[13.5px] font-bold text-ink focus:outline-none focus:ring-2 focus:ring-forest cursor-pointer"
-                  >
-                    {sharePolicies.map((p) => (
-                      <option key={p.managerEmail} value={p.managerEmail}>
-                        {p.managerName} · {p.gosalaName} ({p.managerId})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {/* Active Manager Dossier & Adjuster */}
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                  {/* Left 7 cols: Controls */}
-                  <div className="lg:col-span-7 space-y-5">
-                    <div className="p-4 rounded-xl bg-forest-soft border border-forest/20 flex items-center justify-between">
-                      <div>
-                        <div className="font-semibold text-ink text-[15px]">
-                          {activePolicy.managerName}
-                        </div>
-                        <div className="text-[12px] text-forest font-mono">
-                          {activePolicy.gosalaName} • Unique ID: #
-                          {activePolicy.managerId}
-                        </div>
-                      </div>
-                      <span className="font-mono text-[11px] bg-forest text-white px-2.5 py-0.5 rounded font-bold">
-                        Active Custodian
-                      </span>
-                    </div>
-
-                    {/* Share Slider */}
-                    <div className="space-y-2 p-4 bg-paper rounded-xl border border-line">
-                      <div className="flex items-center justify-between text-[13px]">
-                        <span className="font-semibold text-ink">
-                          Manager Custodian Cut:{" "}
-                          <strong className="text-forest text-[16px]">
-                            {modalSharePct}%
-                          </strong>
-                        </span>
-                        <span className="font-mono text-[12px] text-ink-faint">
-                          Sanctuary Fodder Corpus:{" "}
-                          <strong className="text-emerald-800">
-                            {100 - modalSharePct}%
-                          </strong>
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min="10"
-                        max="50"
-                        step="1"
-                        value={modalSharePct}
-                        onChange={(e) =>
-                          setModalSharePct(Number(e.target.value))
-                        }
-                        className="w-full accent-forest cursor-pointer h-2 bg-card rounded-lg"
-                      />
-                      <div className="flex justify-between text-[11px] font-mono text-ink-faint">
-                        <span>10% (Floor)</span>
-                        <span>25% (Recommended Baseline)</span>
-                        <span>50% (Max Ceiling)</span>
-                      </div>
-                    </div>
-
-                    {/* Bonus Per Puja */}
-                    <div className="space-y-2 p-4 bg-paper rounded-xl border border-line">
-                      <div className="flex items-center justify-between text-[13px]">
-                        <span className="font-semibold text-ink">
-                          Bonus Per Verified Puja (₹)
-                        </span>
-                        <span className="font-mono text-forest font-bold text-[15px]">
-                          +₹{modalBonusPerPuja} / Seva
-                        </span>
-                      </div>
-                      <input
-                        type="number"
-                        min="0"
-                        max="1000"
-                        step="50"
-                        value={modalBonusPerPuja}
-                        onChange={(e) =>
-                          setModalBonusPerPuja(
-                            Math.max(0, Number(e.target.value)),
-                          )
-                        }
-                        className="w-full px-4 py-2 bg-card border border-line rounded-lg text-[14px] font-mono font-bold text-ink focus:outline-none focus:ring-2 focus:ring-forest"
-                      />
-                      <p className="text-[11.5px] text-ink-faint">
-                        Incentive credited directly into the manager's wallet
-                        for every successfully executed Darshan.
-                      </p>
-                    </div>
-
-                    {/* Save Button */}
-                    <div className="pt-2 flex items-center justify-between">
-                      <span className="text-[11.5px] text-ink-soft font-mono">
-                        Last Updated:{" "}
-                        {new Date(activePolicy.lastUpdated).toLocaleDateString(
-                          "en-IN",
-                        )}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleSaveSharePolicyModal}
-                        disabled={savingSharePolicy}
-                        className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg bg-forest text-white text-[13.5px] font-bold hover:bg-forest-deep transition cursor-pointer shadow-md"
-                      >
-                        {savingSharePolicy ? (
-                          <>
-                            <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                            <span>Updating Policy...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Save size={16} />
-                            <span>Save Policy Changes</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Right 5 cols: Live Calculation Preview */}
-                  <div className="lg:col-span-5 bg-paper rounded-xl p-5 border border-line space-y-4">
-                    <div className="flex items-center justify-between border-b border-line pb-3">
-                      <span className="text-[12px] font-mono text-forest uppercase font-bold tracking-wider">
-                        Live Seva Calculation Preview
-                      </span>
-                      <span className="font-mono text-[11px] bg-forest/10 text-forest px-2 py-0.5 rounded font-semibold">
-                        ₹4,000 Seva
-                      </span>
-                    </div>
-
-                    <div className="space-y-2.5 text-[12.5px] font-mono">
-                      <div className="flex justify-between py-1 border-b border-line/60">
-                        <span className="text-ink-soft">
-                          Gross Devotee Seva:
-                        </span>
-                        <span className="font-bold text-ink">
-                          ₹
-                          {modalSimulation.grossDakshina.toLocaleString(
-                            "en-IN",
-                          )}
-                        </span>
-                      </div>
-                      <div className="flex justify-between py-1 border-b border-line/60 text-ink-soft">
-                        <span>
-                          Platform Commission (
-                          {modalSimulation.platformCommissionPct}%):
-                        </span>
-                        <span>
-                          -₹
-                          {modalSimulation.platformFee.toLocaleString("en-IN")}
-                        </span>
-                      </div>
-                      <div className="flex justify-between py-1 border-b border-line/60 font-semibold text-emerald-800">
-                        <span>Gaushala Net Seva (80%):</span>
-                        <span>
-                          ₹{modalSimulation.gaushalaNet.toLocaleString("en-IN")}
-                        </span>
-                      </div>
-                      <div className="flex justify-between py-1.5 border-b border-line text-purple-900 bg-purple-50 px-2.5 rounded">
-                        <span>
-                          Manager Wallet Credit (
-                          {modalSimulation.managerSharePct}%):
-                        </span>
-                        <span className="font-bold text-forest">
-                          +₹
-                          {modalSimulation.managerBaseCut.toLocaleString(
-                            "en-IN",
-                          )}
-                          {modalSimulation.bonusPerPuja > 0 &&
-                            ` (+₹${modalSimulation.bonusPerPuja} bonus)`}
-                        </span>
-                      </div>
-                      <div className="flex justify-between py-1.5 font-bold text-emerald-900 bg-emerald-50 px-2.5 rounded">
-                        <span>
-                          Sanctuary Fodder Corpus (
-                          {modalSimulation.shelterCorpusPct}%):
-                        </span>
-                        <span>
-                          ₹
-                          {modalSimulation.shelterCorpusNet.toLocaleString(
-                            "en-IN",
-                          )}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="p-3 rounded-lg bg-card border border-line text-[11.5px] text-ink-soft leading-snug">
-                      ✓ With this configuration,{" "}
-                      <strong>{activePolicy.managerName}</strong> will earn{" "}
-                      <strong>
-                        ₹
-                        {modalSimulation.managerTotalEarning.toLocaleString(
-                          "en-IN",
-                        )}
-                      </strong>{" "}
-                      in their personal wallet on each completed seva, and the
-                      Gaushala will retain{" "}
-                      <strong>
-                        ₹
-                        {modalSimulation.shelterCorpusNet.toLocaleString(
-                          "en-IN",
-                        )}
-                      </strong>{" "}
-                      for fodder and infrastructure.
-                    </div>
-                  </div>
-                </div>
-
-                {/* Legal / Authority Sign-off */}
-                <div className="p-4 rounded-xl bg-paper-deep border border-line flex items-center justify-between text-[12px] text-ink-soft">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck size={16} className="text-forest" />
-                    <span>
-                      Enforced by Operations Admin ({name}) under Regional
-                      Sanctuary Jurisdiction.
-                    </span>
-                  </div>
-                  <span className="font-mono text-[10.5px] text-ink-faint">
-                    Protocol: GOMAA-SPLIT-RBAC-v2
-                  </span>
-                </div>
-              </div>
-            </div>
-          )}
-
-        {/* ========================================================================= */}
         {/* TAB 3: ROLE METRICS & ACTIVITY LEDGER                                      */}
         {/* ========================================================================= */}
         {activeTab === "metrics" && (

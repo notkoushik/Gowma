@@ -226,7 +226,7 @@ export default function Overview() {
 
   // Dynamically calculate 7-day revenue trend from actual bookings
   const dynamicRevenueSeries = useMemo(() => {
-    const days: { day: string gross: number commission: number }[] = []
+    const days: { day: string; gross: number; commission: number }[] = []
     const now = new Date()
     for (let i = 6; i >= 0; i--) {
       const d = new Date(now)

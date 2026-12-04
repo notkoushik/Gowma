@@ -28,8 +28,9 @@ test("hold release checks ownership and lifecycle instead of deleting blindly", 
   assert.match(router, /status:\s+"RELEASED"/)
 })
 
-test("booking consumes the owned hold in the same Prisma transaction", () => {
-  assert.match(router, /prisma\.\$transaction\(async \(tx\)/)
+test("booking consumes the owned hold in the same ledger transaction as payment", () => {
+  assert.match(router, /const created = await runLedgerTx\(async \(tx\)/)
+  assert.match(router, /await recordBookingPayment\(\{\s*\.\.\.createdBooking,[\s\S]*?\}, tx\)/)
   assert.match(router, /ownedHold\.customerId !== authUser\.userId/)
   assert.match(router, /ownedHold\.status !== "ACTIVE"/)
   assert.match(router, /ownedHold\.expiresAt <= new Date\(\)/)

@@ -596,7 +596,7 @@ function AccountModal({
           setErr("")
           try {
             await walletApi.addAccount({ type, ...f })
-            notify("Payout account saved", "success")
+            notify("Payout account saved", "ok")
             onDone()
           } catch (e: any) {
             setErr(e.message)
@@ -673,7 +673,7 @@ function WithdrawModal({
         r.withdrawal.status === "PAID"
           ? `${money(value)} sent${sandbox ? " (test mode)" : ""}`
           : `${money(value)} is on its way`,
-        "success",
+        "ok",
       )
       onDone()
     } catch (e: any) {
@@ -808,7 +808,7 @@ function SplitPolicyPanel() {
     <Panel>
       <PanelHead
         title="Manager share"
-        desc={`Platform commission is ${view.platformPct}% (set by Super Admin). You decide the manager's share; you keep what remains. Changes need Super Admin approval.`}
+        desc="Request a manager percentage of the pre-tax amount. Super Admin approves changes. Operations receives the remainder after the manager share and platform commission."
       />
       <div className="overflow-x-auto">
         <table className="w-full text-[13px] min-w-[520px]">
@@ -816,7 +816,7 @@ function SplitPolicyPanel() {
             <tr>
               <th className="px-5 py-2 font-medium">Gaushala</th>
               <th className="px-2 py-2 font-medium text-right">Manager</th>
-              <th className="px-2 py-2 font-medium text-right">You</th>
+              <th className="px-2 py-2 font-medium text-right">Platform</th>
               <th className="px-5 py-2 font-medium text-right"> </th>
             </tr>
           </thead>
@@ -842,7 +842,7 @@ function SplitPolicyPanel() {
                   {p.managerPct}%
                 </td>
                 <td className="px-2 py-2 text-right font-mono">
-                  {p.adminPct}%
+                  {p.platformFixedRupees === null ? `${p.platformPct}% of seva` : `₹${p.platformFixedRupees} per booking`}
                 </td>
                 <td className="px-5 py-2 text-right">
                   {pending.has(p.gosalaId) ? (
@@ -914,7 +914,7 @@ function SplitPolicyPanel() {
         >
           <Field
             label="Manager percentage"
-            hint={`Now ${edit.current}%. You would keep ${Math.max(0, +(100 - view.platformPct - Number(pct || 0)).toFixed(2))}% after the ${view.platformPct}% platform commission.`}
+            hint={`Currently ${edit.current}% of the pre-tax amount`}
           >
             <input
               className={inputCls}
@@ -939,7 +939,7 @@ function SplitPolicyPanel() {
               setErr("")
               try {
                 await walletApi.requestSplit(edit.gosalaId, Number(pct), reason)
-                notify("Sent to the Super Admin for approval", "success")
+                notify("Sent to the Super Admin for approval", "ok")
                 setEdit(null)
                 void load()
               } catch (e: any) {

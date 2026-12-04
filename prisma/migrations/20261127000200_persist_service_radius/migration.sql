@@ -1,0 +1,3 @@
+ALTER TABLE "master_pricing_config"
+ADD COLUMN "maxRadiusKm" INTEGER NOT NULL DEFAULT 500
+CHECK ("maxRadiusKm" BETWEEN 1 AND 500);

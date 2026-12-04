@@ -1,42 +1,51 @@
 import { execSync } from "child_process"
+import { existsSync, readFileSync } from "node:fs"
+import { createRequire } from "node:module"
 
 console.log("[Build] Running prisma generate...")
 try {
-  execSync("npx prisma generate", { stdio: "inherit" })
+  execSync("npx prisma generate", { stdio: ["ignore", "inherit", "pipe"] })
 } catch (err) {
-  if (process.platform === "win32") {
-    console.warn("[Build] Windows query engine DLL lock notice: proceeding with existing generated client...")
-  } else {
-    console.error("[Build] prisma generate failed:", err.message)
+  const details = err.stderr?.toString() || err.message
+  const require = createRequire(import.meta.url)
+  const clientSchema = "node_modules/.prisma/client/schema.prisma"
+  const schemaText = (path) => readFileSync(path, "utf8").replace(/\r\n/g, "\n")
+  const lockedEngine = process.platform === "win32" && /EPERM:.*rename.*query_engine-windows\.dll\.node/i.test(details)
+  if (!lockedEngine || !existsSync(clientSchema) || schemaText(clientSchema) !== schemaText("prisma/schema.prisma") ||
+      require("@prisma/client").Prisma.prismaVersion.client !== require("prisma/package.json").version) {
+    console.error("[Build] prisma generate failed:", details)
     process.exit(1)
   }
+  console.warn("[Build] Windows engine is in use. Verified the existing client schema and version.")
 }
 
 const dbUrl =
   process.env.DATABASE_URL ||
+  process.env.DATABASE_PRISMA_URL ||
   process.env.POSTGRES_PRISMA_URL ||
   process.env.POSTGRES_URL ||
   process.env.STORAGE_POSTGRES_PRISMA_URL ||
+  process.env.DATABASE_PRISMA_DATABASE_URL ||
+  process.env.DATABASE_POSTGRES_URL ||
   ""
 if (dbUrl) {
   process.env.DATABASE_URL = dbUrl
 }
 
-if (dbUrl && !dbUrl.includes("localhost") && !dbUrl.includes("127.0.0.1")) {
-  console.log("[Build] Cloud PostgreSQL detected. Synchronizing Prisma schema to cloud database...")
+if (process.env.VERCEL && !dbUrl) {
+  console.error("[Build] No PostgreSQL connection is configured for this Vercel environment.")
+  process.exit(1)
+}
+
+const dbHost = dbUrl ? new URL(dbUrl).hostname : ""
+if (dbHost && !["localhost", "127.0.0.1", "[::1]"].includes(dbHost)) {
+  console.log("[Build] Applying tracked PostgreSQL migrations...")
   try {
-    try {
-      execSync("npx prisma migrate deploy", { stdio: "inherit" })
-    } catch {
-      console.log("[Build] Applying direct schema sync via db push...")
-      execSync("npx prisma db push --skip-generate", { stdio: "inherit" })
-    }
-    console.log("[Build] Cloud database schema synchronized successfully!")
-    // SAFEGUARD: Never run automated seeding or data mutation during build/deploy.
-    // Live customer, manager, admin, booking, and wallet records are strictly preserved.
-  } catch (err) {
-    console.error("[Deploy] Cloud database sync notice:", err.message)
+    execSync("npx prisma migrate deploy", { stdio: "inherit" })
+  } catch {
+    console.error("[Build] PostgreSQL migrations failed.")
+    process.exit(1)
   }
 } else {
-  console.log("[Build] Skipping cloud DB push (local/offline environment).")
+  console.log("[Build] No cloud database migration required for this build.")
 }

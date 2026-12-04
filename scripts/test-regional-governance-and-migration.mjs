@@ -8,6 +8,12 @@ import {
 import crypto from "node:crypto"
 
 async function runRegionalGovernanceTestSuite() {
+  const database = new URL(process.env.DATABASE_URL || "postgresql://invalid")
+  if (!["127.0.0.1", "localhost", "[::1]"].includes(database.hostname) ||
+      !database.searchParams.get("schema")?.includes("test")) {
+    throw new Error("Regional tests require a disposable local PostgreSQL schema")
+  }
+  await prisma.masterPricingConfig.upsert({ where: { id: 1 }, update: {}, create: { id: 1 } })
   const harness = new TestHarness(
     "SUPER ADMIN REGIONAL GOVERNANCE & DATA MIGRATION E2E TEST",
   )
@@ -365,8 +371,8 @@ async function runRegionalGovernanceTestSuite() {
       "Certificate confirms Old Admin deactivated",
     )
     harness.assert(
-      cert?.bankingHandoverStatus === "COMPLETED",
-      "Certificate confirms banking separation protocol completed",
+      cert?.bankingHandoverStatus === "PENDING_VERIFICATION",
+      "Certificate leaves payouts pending until a wallet payout account is available",
     )
 
     // --------------------------------------------------------------------------------
@@ -430,6 +436,8 @@ async function runRegionalGovernanceTestSuite() {
       history.some((h) => h.id === cert.id),
       "Audit trail ledger records Migration Certificate in history",
     )
+    const durable = await prisma.operationalMigrationRecord.findUnique({ where: { id: cert.id } })
+    harness.assert(Boolean(durable), "Migration certificate is persisted in PostgreSQL")
 
     // --------------------------------------------------------------------------------
     // 9. SECURITY & BOUNDARY VIOLATION PREVENTION

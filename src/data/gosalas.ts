@@ -37,7 +37,7 @@ export type Gosala = {
   email: string
   managerId: string
   managerName: string
-  assignedManagers?: { id: string; name: string; phone?: string; email?: string }[]
+  assignedManagers?: { id: string; rawUserId?: string; name: string; phone?: string; email?: string }[]
   caretaker: string
   caretakerPhone?: string
   caretakerShift?: string
@@ -67,6 +67,7 @@ export type Gosala = {
   // Gaushala-Specific Commission, Tax & Settlement Economics
   partnershipTier?: PartnershipTier
   commissionType?: CommissionType
+  commissionValue?: number
   customCommissionPct?: number // e.g. 8 for 8%
   customCommissionFlat?: number // e.g. 400 for ₹400 flat
   taxTreatment?: TaxTreatment
@@ -79,6 +80,7 @@ export type Gosala = {
   governingAdminEmail?: string
   adminId?: string
   adminName?: string
+  adminEmail?: string
   isActingManager?: boolean
   actAsManagerMyself?: boolean
   newManager?: { name: string; phone?: string; email?: string; password?: string }

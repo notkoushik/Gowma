@@ -11,6 +11,7 @@ export interface CachedRoute {
   durationMin: number
   summary: string
   cachedAt: number
+  isFallback?: boolean
 }
 
 // In-Memory LRU Route Cache with 2-hour TTL
@@ -20,11 +21,12 @@ const CACHE_TTL_MS = 2 * 60 * 60 * 1000
 export async function getOrFetchRoadRoute(
   origin: LatLng,
   destination: LatLng,
+  options: { allowFallback?: boolean } = {},
 ): Promise<CachedRoute> {
   const cacheKey = `${origin[0].toFixed(4)},${origin[1].toFixed(4)}->${destination[0].toFixed(4)},${destination[1].toFixed(4)}`
   const existing = routeCache.get(cacheKey)
 
-  if (existing && Date.now() - existing.cachedAt < CACHE_TTL_MS) {
+  if (existing && Date.now() - existing.cachedAt < CACHE_TTL_MS && (options.allowFallback !== false || !existing.isFallback)) {
     return existing
   }
 
@@ -51,6 +53,7 @@ export async function getOrFetchRoadRoute(
           durationMin: Math.max(1, Math.round(route.duration / 60)),
           summary: route.legs?.[0]?.summary || "City Roadway",
           cachedAt: Date.now(),
+          isFallback: false,
         }
 
         routeCache.set(cacheKey, cached)
@@ -64,6 +67,10 @@ export async function getOrFetchRoadRoute(
     )
   }
 
+  if (options.allowFallback === false) {
+    throw new Error("Road distance could not be verified")
+  }
+
   // Fallback: Generate safe road-like intermediate waypoints
   const midLat = (origin[0] + destination[0]) / 2
   const midLng = (origin[1] + destination[1]) / 2
@@ -75,6 +82,7 @@ export async function getOrFetchRoadRoute(
     durationMin: 12,
     summary: "Arterial Corridors",
     cachedAt: Date.now(),
+    isFallback: true,
   }
 
   routeCache.set(cacheKey, fallback)

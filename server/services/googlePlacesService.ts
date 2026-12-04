@@ -7,7 +7,7 @@
  * 3. Coordinate parser (decimal degrees and DMS from Google Maps copy/paste)
  */
 
-import { findNearestOperationalHub } from "./hubService.ts"
+import { findNearestOperationalHub, getAllOperationalHubs } from "./hubService.ts"
 
 export interface ResolvedGooglePlace {
   id: string
@@ -153,7 +153,7 @@ export async function resolveGoogleMapsLinkOrCoords(input: string): Promise<Reso
   // Case 1: Raw coordinates entered
   const directCoords = parseRawCoordinates(cleanInput)
   if (directCoords) {
-    const nearest = findNearestOperationalHub(directCoords.lat, directCoords.lng)
+    const nearest = await findNearestOperationalHub(directCoords.lat, directCoords.lng)
     return {
       id: `coord-${directCoords.lat.toFixed(4)}-${directCoords.lng.toFixed(4)}`,
       name: `Gaushala Premise (${directCoords.lat.toFixed(4)}, ${directCoords.lng.toFixed(4)})`,
@@ -185,7 +185,7 @@ export async function resolveGoogleMapsLinkOrCoords(input: string): Promise<Reso
     const placeName = extractPlaceNameFromGoogleUrl(targetUrl)
 
     if (coords) {
-      const nearest = findNearestOperationalHub(coords.lat, coords.lng)
+      const nearest = await findNearestOperationalHub(coords.lat, coords.lng)
       const name = placeName || "Custom Gaushala from Google Maps"
       const address = placeName
         ? `${placeName}, ${nearest.hub.city}, ${nearest.hub.state}`
@@ -236,10 +236,12 @@ export async function searchGooglePlacesApi(
     const data = await res.json()
     if (!Array.isArray(data.results)) return []
 
-    return data.results.slice(0, 5).map((p: any) => {
-      const lat = p.geometry?.location?.lat || 17.4156
-      const lng = p.geometry?.location?.lng || 78.4358
-      const nearest = findNearestOperationalHub(lat, lng)
+    const hubs = await getAllOperationalHubs()
+    const places = data.results.filter((place: any) =>
+      Number.isFinite(place.geometry?.location?.lat) && Number.isFinite(place.geometry?.location?.lng))
+    return await Promise.all(places.slice(0, 5).map(async (p: any) => {
+      const { lat, lng } = p.geometry.location
+      const nearest = await findNearestOperationalHub(lat, lng, hubs)
 
       return {
         id: `gplaces-${p.place_id}`,
@@ -254,7 +256,7 @@ export async function searchGooglePlacesApi(
         hubName: nearest.hub.name,
         suggestedRegion: `${nearest.hub.name} (${nearest.hub.city}, ${nearest.hub.state})`,
       }
-    })
+    }))
   } catch (err) {
     console.warn("Google Places API search failed:", err)
     return []

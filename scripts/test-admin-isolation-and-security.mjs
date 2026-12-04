@@ -151,53 +151,12 @@ async function runSecurityIsolationTestSuite() {
     // --------------------------------------------------------------------------------
     console.log("\n[TEST 6] Testing Fail-Closed Booking Payment Enforcement...")
 
-    // Calculate a legitimate quote first
-    const calcRes = await handleApiRequest(
-      "POST",
-      "/api/pricing/calculate",
-      JSON.stringify({
-        baseRate: 3500,
-        gosala: "Surya",
-        animal: "Gauri",
-        durationMin: 60,
-        distanceKm: 0,
-        addonsCost: 0,
-      }),
-      { authorization: `Bearer ${customerToken}` }
-    )
-
-    harness.assert(Boolean(calcRes?.body?.quoteToken), "Legitimate server quote token obtained")
-
-    const registeredUserName = attackRes?.body?.user?.name || "Malicious Attacker"
-
+    const service = await harness.createBookableService()
+    const headers = { authorization: `Bearer ${customerToken}` }
+    const { quote, booking } = await harness.getBookingQuote(service, headers, attackRes.body.user.name)
+    harness.assert(quote.status === 200 && Boolean(quote.body.quoteToken), "Legitimate server quote token obtained")
     const noPayBookingRes = await handleApiRequest(
-      "POST",
-      "/api/bookings",
-      JSON.stringify({
-        booking: {
-          id: `GMA-${Date.now()}`,
-          customer: registeredUserName,
-          phone: testPhone,
-          gosala: "Surya",
-          animal: "Gauri",
-          durationMin: 60,
-          total: calcRes?.body?.total,
-          base: calcRes?.body?.base,
-          tax: calcRes?.body?.tax,
-          transport: calcRes?.body?.transport,
-          extraTime: calcRes?.body?.extraTime,
-          addons: calcRes?.body?.addons,
-          discount: 0,
-          commissionPct: calcRes?.body?.commissionPct,
-          commissionSnapshot: calcRes?.body?.commission,
-          freeKmSnapshot: calcRes?.body?.freeKmSnapshot,
-          perKmSnapshot: calcRes?.body?.perKmSnapshot,
-          extraUnitRateSnapshot: calcRes?.body?.extraUnitRateSnapshot,
-        },
-        quoteToken: calcRes?.body?.quoteToken,
-        // payment omitted entirely!
-      }),
-      { authorization: `Bearer ${customerToken}` }
+      "POST", "/api/bookings", JSON.stringify({ booking, quoteToken: quote.body.quoteToken }), headers,
     )
 
     harness.assert(noPayBookingRes?.status === 402, "Booking without payment proof is fail-closed rejected with 402 Payment Required", `status=${noPayBookingRes?.status}`)

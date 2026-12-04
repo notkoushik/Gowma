@@ -1,4 +1,4 @@
-export type BookingStatus = "Payment Verified" | "Manager Review" | "Manager Confirmed" | "Admin Review" | "Confirmed" | "In Service" | "Completed" | "Rejected"
+export type BookingStatus = "Payment Verified" | "Manager Review" | "Manager Confirmed" | "Admin Review" | "Confirmed" | "In Service" | "Completed" | "Rejected" | "Cancelled" | "Refunded"
 
 export type ApprovalRecord = {
   userId: string
@@ -27,6 +27,7 @@ export type Booking = {
   transport: number
   addons: number
   tax: number
+  taxPct?: number
   discount: number
   total: number
   commissionPct: number
@@ -71,6 +72,11 @@ export type Booking = {
   paymentOrderId?: string
   paymentId?: string
   walletTxId?: string
+  customerLat?: number
+  customerLng?: number
+  selectedAddons?: Array<{ id: string; qty: number }>
+  bovineHandedOver?: boolean
+  bovineHandedOverAt?: string
 }
 
 export type PricingConfig = {
@@ -92,6 +98,8 @@ export type PricingConfig = {
 
 export type GosalaManager = {
   id: string
+  userId?: string
+  rawUserId?: string
   name: string
   email: string
   phone: string

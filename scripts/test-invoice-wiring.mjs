@@ -29,7 +29,8 @@ test("Invoice Suite 1: SevaTaxInvoiceModal component integrity & compliance", ()
 
   // 5. Payment & Security OTP
   assert.ok(code.includes("Payment &amp; Escrow Verification") || code.includes("Payment & Escrow Verification"), "Must show payment escrow proof");
-  assert.ok(code.includes("Sacred Altar Handover OTP"), "Must display handover OTP security box");
+  assert.ok(code.includes("Handover verification"), "Must display handover verification");
+  assert.ok(!code.includes("booking.handoverOtp"), "Must keep the code off shareable invoices");
   assert.ok(code.includes("Section 80G"), "Must include 80G tax exemption and PCA 1960 compliance notice");
 });
 

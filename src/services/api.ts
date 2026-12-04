@@ -4,6 +4,7 @@ import type {
   GosalaManager,
   Settlement,
 } from "../data/mock"
+import type { Animal } from "../data/animals"
 
 const API_BASE = ""
 
@@ -84,6 +85,7 @@ export const api = {
       ok: boolean
       token: string
       user: any
+      error?: string
     }>("/api/auth/admin-login", {
       method: "POST",
       body: JSON.stringify({ email: emailOrPhone, password }),
@@ -195,6 +197,7 @@ export const api = {
     return request<{
       ok: boolean
       user: any
+      error?: string
     }>("/api/users", {
       method: "POST",
       body: JSON.stringify(data),
@@ -268,12 +271,14 @@ export const api = {
     date: string,
     time: string,
     duration: number = 60,
+    gosala?: string,
   ) {
     const q = new URLSearchParams({
       animal,
       date,
       time,
       duration: String(duration),
+      ...(gosala ? { gosala } : {}),
     })
     return request<{
       available: boolean
@@ -310,21 +315,14 @@ export const api = {
   },
 
   async calculatePrice(params: {
-    baseRate?: number
     durationMin: number
-    distanceKm: number
-    addonsCost?: number
-    discount?: number
-    taxPct?: number
-    commissionPct?: number
-    commissionFlat?: number
+    destinationLat: number
+    destinationLng: number
     gosalaId?: string
     gosala?: string
-    freeKm?: number
-    perKm?: number
-    extraUnitMin?: number
-    extraUnitRate?: number
     animal?: string
+    selectedAddons?: Array<{ id: string; qty: number }>
+    pairService?: boolean
   }) {
     return request<any>("/api/pricing/calculate", {
       method: "POST",
@@ -352,7 +350,7 @@ export const api = {
     })
   },
 
-  async createRazorpayOrder(params: { quoteToken: string holdId: string }) {
+  async createRazorpayOrder(params: { quoteToken: string; holdId: string }) {
     return request<{
       ok: boolean
       orderId: string
@@ -564,14 +562,17 @@ export const api = {
     })
   },
 
-  async toggleSlotBlock(animal: string, date: string, time: string) {
+  async toggleSlotBlock(animal: string, date: string, time: string, blocked?: boolean) {
     return request<{
-      key: string
-      blocked: string[]
+      blocked: boolean
     }>("/api/slots/toggle-block", {
       method: "POST",
-      body: JSON.stringify({ animal, date, time }),
+      body: JSON.stringify({ animal, date, time, blocked }),
     })
+  },
+
+  async getSlotBlocks() {
+    return request<{ blocks: { animalName: string; animalId: string; date: string; timeSlot: string }[] }>("/api/slots/blocks")
   },
 
   async verifyAnimal(name: string, approved: boolean, reason?: string) {
@@ -609,15 +610,14 @@ export const api = {
     name: string,
     status: string,
     reason?: string,
-    cooldownMinutes?: number,
+    welfare?: Pick<Partial<Animal>, "cooldownMinutes" | "maxDailyTrips" | "maxRadiusKm">,
   ) {
     return request<{
       success: boolean
-      animal: string
-      status: string
+      animal: Animal
     }>(`/api/animals/${encodeURIComponent(name)}/status`, {
       method: "POST",
-      body: JSON.stringify({ status, reason, cooldownMinutes }),
+      body: JSON.stringify({ status, reason, ...welfare }),
     })
   },
 

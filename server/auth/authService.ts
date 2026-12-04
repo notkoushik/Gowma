@@ -1,6 +1,8 @@
+import { LedgerError, runLedgerTx } from "../services/ledgerService.ts"
+import { metadataObject } from "../services/animalRecords.ts"
 import { prisma } from "../prisma.ts"
 import { signJwt, verifyJwt, type JwtPayload } from "./jwt.ts"
-import { getUserMeta, saveUserMeta, deleteUserMeta } from "../userMeta.ts"
+import { getUserMeta, saveUserMeta } from "../userMeta.ts"
 import { getGosalaMeta, saveGosalaMeta } from "../gosalaMeta.ts"
 import { getOrCreateWallet } from "../services/walletService.ts"
 import { hashPassword, isPasswordHash, verifyPassword } from "./password.ts"
@@ -45,7 +47,6 @@ export function recordAdminLoginAttempt(ipOrKey: string, success: boolean): void
   adminRateLimitMap.set(ipOrKey, entry)
 }
 
-export const inMemoryPasswords = new Map<string, string>()
 
 export interface UserSessionData {
   token: string
@@ -572,9 +573,10 @@ export async function adminCreateUser(
   const dbRole = mapFrontendToDbRole(role)
   const feRole = mapDbRoleToFrontend(dbRole)
 
-  const passwordRaw = payload.password && payload.password.length >= 6
-    ? payload.password
-    : "Manager@Gomaa2026!"
+  const passwordRaw = typeof payload.password === "string" ? payload.password : ""
+  if (passwordRaw.length < 8) {
+    throw new Error("A password of at least 8 characters is required")
+  }
   const passwordHash = hashPassword(passwordRaw)
 
   // Check if user already exists
@@ -590,6 +592,9 @@ export async function adminCreateUser(
   let user: any
 
   if (existing) {
+    if (adminUser?.role !== "super_admin" || existing.email.toLowerCase() !== emailNorm) {
+      throw new Error("An account with that email or phone already exists")
+    }
     user = await prisma.user.update({
       where: { id: existing.id },
       data: {
@@ -614,12 +619,6 @@ export async function adminCreateUser(
       },
     })
   }
-
-  // Persist password in memory & metadata
-  saveUserMeta(user.email, { password: passwordRaw })
-  saveUserMeta(user.id, { password: passwordRaw })
-  inMemoryPasswords.set(user.email.toLowerCase(), passwordRaw)
-  inMemoryPasswords.set(user.id, passwordRaw)
 
   // Ensure wallet exists
   try {
@@ -810,7 +809,7 @@ export async function getAllUsers() {
     ])
 
     if (users && users.length > 0) {
-      return users.map((u: any) => {
+      return users.filter((user) => !metadataObject(user.metadata).archivedAt).map((u: any) => {
         let assignedGosalas = (u.managerAssignments || []).map((a: any) => ({
           id: a.gosala.id,
           name: a.gosala.name,
@@ -884,46 +883,53 @@ export async function updateUser(id: string, updates: Partial<RegisterUserPayloa
   return safeUpdated
 }
 
-/**
- * Delete a user from PostgreSQL (idempotent & supports ID, uniqueId, or email)
- */
-export async function deleteUser(id: string) {
-  if (!id) return null
-  const cleanId = id.startsWith("MGR-") ? id.replace(/^MGR-/, "") : id
-
-  // 1. Locate user by any valid identifier
-  const u = await prisma.user.findFirst({
-    where: {
-      OR: [
-        { id },
-        { id: cleanId },
-        { uniqueId: id },
-        { email: { equals: id, mode: "insensitive" } },
-        { name: { equals: id, mode: "insensitive" } },
-      ],
-    },
-  })
-
-  if (u) {
-    deleteUserMeta(u.email)
-    deleteUserMeta(u.id)
-
-    // Clean up manager assignments before deleting
-    await prisma.gosalaManagerAssignment.deleteMany({
-      where: { userId: u.id },
-    }).catch(() => {})
-
-    try {
-      await prisma.user.delete({ where: { id: u.id } })
-    } catch (err: any) {
-      console.warn("[deleteUser] prisma delete notice:", err?.message)
+export async function archiveAccount(id: string) {
+  return runLedgerTx(async (tx) => {
+    const user = await tx.user.findUnique({ where: { id } })
+    if (!user) return
+    if (user.role === "SUPER_ADMIN") throw new LedgerError("Super Admin accounts cannot be archived here", "CONFLICT")
+    const current = metadataObject(user.metadata)
+    if (current.archivedAt) return
+    if (user.role === "OPERATIONS_ADMIN" && await tx.gosala.count({
+      where: { OR: [{ adminId: id }, { adminId: null, adminEmail: { equals: user.email, mode: "insensitive" } }] },
+    })) {
+      throw new LedgerError("Transfer this admin's Gaushala portfolio before archiving the account", "CONFLICT")
     }
-    return { id: u.id, email: u.email, deleted: true }
-  }
+    const assignments = await tx.gosalaManagerAssignment.findMany({
+      where: { userId: id, status: "Active" }, include: { gosala: true },
+    })
+    await tx.user.update({ where: { id, updatedAt: user.updatedAt }, data: {
+      isActive: false, metadata: { ...current, archivedAt: new Date().toISOString() },
+    } })
+    await tx.gosalaManagerAssignment.updateMany({ where: { userId: id }, data: { status: "Inactive" } })
+    for (const { gosala } of assignments) {
+      const replacement = await tx.gosalaManagerAssignment.findFirst({
+        where: { gosalaId: gosala.id, status: "Active", user: { isActive: true } },
+        select: { user: { select: { id: true, name: true } } },
+        orderBy: { assignedAt: "asc" },
+      })
+      await tx.gosala.update({
+        where: { id: gosala.id, updatedAt: gosala.updatedAt },
+        data: { metadata: {
+          ...metadataObject(gosala.metadata),
+          managerId: replacement?.user.id ?? gosala.adminId ?? "",
+          managerName: replacement?.user.name ?? "Operations Admin (Acting Manager)",
+          isActingManager: !replacement,
+          actAsManagerMyself: !replacement,
+        } },
+      })
+    }
+  })
+}
 
-  // Idempotent: If user already does not exist in DB, treat as successful removal
-  deleteUserMeta(id)
-  return { id, deleted: true }
+/** Archive a user while retaining their wallet, bookings and audit trail. */
+export async function deleteUser(id: string) {
+  const user = await prisma.user.findFirst({
+    where: { OR: [{ id }, { uniqueId: id }, { email: { equals: id, mode: "insensitive" } }] },
+    select: { id: true, email: true },
+  })
+  if (user) await archiveAccount(user.id)
+  return { id: user?.id ?? id, email: user?.email, deleted: true }
 }
 
 /**

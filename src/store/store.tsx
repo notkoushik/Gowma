@@ -11,21 +11,19 @@ import {
 import { CheckCircle2, AlertCircle, AlertTriangle, Info, X } from "lucide-react"
 import {
   type Booking,
-  type BookingStatus,
-  type ApprovalRecord,
   type GosalaManager,
   type Settlement,
 } from "../data/mock"
-import { tripStages } from "../data/driver"
 import type { RoleId } from "../data/roles"
 import {
   type Animal,
   type AnimalOperationalStatus,
   type EmpanelledVet,
 } from "../data/animals"
-import { type Gosala, GOSALA_PHOTO_PRESETS } from "../data/gosalas"
+import type { Gosala } from "../data/gosalas"
 import { initialProfiles, type RoleProfile } from "../data/profiles"
 import { api, type RazorpayProof } from "../services/api"
+import { wsClient } from "../services/websocket"
 
 export type { Gosala } from "../data/gosalas"
 
@@ -219,7 +217,7 @@ type Store = {
   settlements: Settlement[]
   profiles: Record<RoleId, RoleProfile>
   activeProfile: RoleProfile
-  updateProfile: (role: RoleId, updates: Partial<RoleProfile>) => Promise<void>
+  updateProfile: (role: RoleId, updates: Partial<RoleProfile>) => Promise<boolean>
   currentRole: RoleId | null
   setCurrentRole: (r: RoleId | null) => void
   createBooking: (
@@ -240,7 +238,7 @@ type Store = {
     remark: string,
     adminName?: string,
   ) => void
-  assignDriver: (id: string, driver: string) => void
+  assignDriver: (id: string, driver: string) => Promise<boolean>
   assignPorterTransport: (
     bookingId: string,
     porterData: {
@@ -262,55 +260,48 @@ type Store = {
   verifyHandoverOtp: (
     id: string,
     otp: string,
-  ) => Promise<{ success: boolean error?: string }>
+  ) => Promise<{ success: boolean; error?: string }>
   updatePricing: (patch: Partial<PricingConfig>) => Promise<void>
   toggleSlotBlock: (animal: string, date: string, time: string) => void
   updateAnimalStatus: (
     name: string,
     status: AnimalOperationalStatus,
     note?: string,
-  ) => void
-  updateAnimalWelfareConfig: (
-    animalName: string,
-    config: {
-      maxDailyTrips?: number
-      cooldownMinutes?: number
-      maxRadiusKm?: number
-    },
-  ) => void
+    welfare?: Pick<Partial<Animal>, "cooldownMinutes" | "maxDailyTrips" | "maxRadiusKm">,
+  ) => Promise<boolean>
   checkAnimalAvailability: (
     animal: string,
     date: string,
     time: string,
     durationMin?: number,
   ) => SlotCheckResult
-  addAnimal: (animal: Animal) => void
-  verifyAnimal: (name: string, approved: boolean, reason?: string) => void
-  updateAnimal: (name: string, patch: Partial<Animal>) => void
-  deleteAnimal: (name: string) => void
+  addAnimal: (animal: Animal) => Promise<boolean>
+  verifyAnimal: (name: string, approved: boolean, reason?: string) => Promise<boolean>
+  updateAnimal: (name: string, patch: Partial<Animal>) => Promise<boolean>
+  deleteAnimal: (name: string) => Promise<boolean>
   refreshAnimals: () => Promise<Animal[]>
   refreshGosalas: () => Promise<Gosala[]>
   vets: EmpanelledVet[]
-  addVet: (vet: EmpanelledVet) => void
-  updateVet: (id: string, patch: Partial<EmpanelledVet>) => void
-  deleteVet: (id: string) => void
+  addVet: (vet: EmpanelledVet) => Promise<boolean>
+  updateVet: (id: string, patch: Partial<EmpanelledVet>) => Promise<boolean>
+  deleteVet: (id: string) => Promise<boolean>
   gosalas: Gosala[]
   activeGosalaFilter: string
   setActiveGosalaFilter: (name: string) => void
   activeManagerGosala: string
   setActiveManagerGosala: (name: string) => void
-  addGosala: (gosala: Omit<Gosala, "id"> | Gosala) => Gosala
-  updateGosala: (id: string, patch: Partial<Gosala>) => void
-  deleteGosala: (id: string) => void
+  addGosala: (gosala: Omit<Gosala, "id"> | Gosala) => Promise<Gosala | undefined>
+  updateGosala: (id: string, patch: Partial<Gosala>) => Promise<boolean>
+  deleteGosala: (id: string) => Promise<boolean>
   addManager: (
     mgr: Omit<GosalaManager, "id" | "assignedDate"> & { gosalas?: string[] },
-  ) => void
+  ) => Promise<boolean>
   updateManager: (
     id: string,
     patch: Partial<GosalaManager> & { gosalas?: string[] },
-  ) => void
-  toggleManagerStatus: (id: string) => void
-  deleteManager: (id: string) => void
+  ) => Promise<boolean>
+  toggleManagerStatus: (id: string) => Promise<boolean>
+  deleteManager: (id: string) => Promise<boolean>
   advanceSettlement: (gosala: string) => void
   approveSettlementBatch: (batch: string) => void
   executeSettlementSweep: (options?: {
@@ -555,67 +546,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
     )
   }, [profiles, currentRole])
 
-  const updateProfile = useCallback(
-    async (role: RoleId, updates: Partial<RoleProfile>) => {
-      setProfiles((prev) => {
-        const existing = prev[role] || initialProfiles[role]
-        const updated: RoleProfile = {
-          ...existing,
-          ...updates,
-          customerData: updates.customerData
-            ? {
-                ...(existing.customerData ||
-                  initialProfiles.customer.customerData!),
-                ...updates.customerData,
-              }
-            : existing.customerData,
-          managerData: updates.managerData
-            ? {
-                ...(existing.managerData ||
-                  initialProfiles.manager.managerData!),
-                ...updates.managerData,
-              }
-            : existing.managerData,
-          driverData: updates.driverData
-            ? {
-                ...(existing.driverData || initialProfiles.driver.driverData!),
-                ...updates.driverData,
-              }
-            : existing.driverData,
-          adminData: updates.adminData
-            ? {
-                ...(existing.adminData || initialProfiles.admin.adminData!),
-                ...updates.adminData,
-              }
-            : existing.adminData,
-          bankDetails:
-            updates.bankDetails !== undefined
-              ? updates.bankDetails
-                ? { ...(existing.bankDetails || {}), ...updates.bankDetails }
-                : undefined
-              : existing.bankDetails,
-          settlementSchedule:
-            updates.settlementSchedule !== undefined
-              ? updates.settlementSchedule
-                ? {
-                    ...(existing.settlementSchedule || {}),
-                    ...updates.settlementSchedule,
-                  }
-                : undefined
-              : existing.settlementSchedule,
-        }
-        return { ...prev, [role]: updated }
-      })
+  const saveChange = useCallback(async <T,>(request: () => Promise<T>, success?: string) => {
+    try {
+      const result = await request()
+      if (success) notify(success, "ok")
+      return result
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Could not save the change", "danger")
+      return undefined
+    }
+  }, [notify])
 
-      try {
-        await api.updateProfile(role, updates)
-      } catch (err) {
-        console.warn("API profile sync fallback:", err)
-      }
-      notify("Profile updated successfully", "ok")
-    },
-    [notify],
-  )
+  const updateProfile = useCallback(async (role: RoleId, updates: Partial<RoleProfile>) => {
+    const saved = await saveChange(() => api.updateProfile(role, updates), "Profile updated")
+    if (!saved) return false
+    setProfiles((previous) => ({ ...previous, [role]: saved.profile }))
+    setAuthUser((current: { id?: string; userId?: string; name?: string; phone?: string } | null) => current && (current.userId || current.id) === saved.profile.id ? {
+      ...current, name: saved.profile.name, phone: saved.profile.phone,
+    } : current)
+    return true
+  }, [saveChange])
 
   // Sync state from backend on startup and session updates
   const loadBackendState = useCallback(async () => {
@@ -672,6 +622,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setAuthUser(meRes.user)
       } else {
         // Token was invalid or expired: clear it to prevent repeated 401/403 request storms
+        wsClient.close()
         setAuthTokenState(null)
         setAuthUser(null)
         try {
@@ -692,6 +643,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const isSuper = role === "super_admin"
       const isAdmin = role === "admin"
       const isManager = role === "manager"
+      if (isSuper || isAdmin || isManager) {
+        const schedule = await api.getSlotBlocks().catch(() => null)
+        if (schedule) {
+          const byAnimal: Record<string, string[]> = {}
+          for (const block of schedule.blocks) {
+            for (const key of [block.animalId, block.animalName]) {
+              (byAnimal[`${key}-${block.date}`] ??= []).push(block.timeSlot)
+            }
+          }
+          setBlockedSlots(byAnimal)
+        }
+      } else {
+        setBlockedSlots({})
+      }
       const canAccessSettlements = isSuper || isAdmin || isManager
       const canAccessManagers = isSuper || isAdmin || isManager
 
@@ -742,7 +707,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (bkRes?.bookings && Array.isArray(bkRes.bookings)) {
         const sanitized = bkRes.bookings.map((b: any) => ({
           ...b,
-          handoverOtp: b.handoverOtp || "4819",
           handoverOtpVerified: Boolean(b.handoverOtpVerified),
         }))
         setBookings(sanitized)
@@ -770,6 +734,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const setAuthSession = useCallback(
     (token: string, user: any) => {
+      if (token !== authToken) wsClient.close()
       setAuthTokenState(token)
       setAuthUser(user)
       try {
@@ -779,10 +744,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       } catch {}
       loadBackendState()
     },
-    [loadBackendState],
+    [authToken, loadBackendState],
   )
 
   const clearAuthSession = useCallback(() => {
+    wsClient.close()
     setAuthTokenState(null)
     setAuthUser(null)
     try {
@@ -814,87 +780,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [],
   )
 
-  const updatePricing = useCallback(
-    async (patchData: Partial<PricingConfig>) => {
-      // Optimistic / fast local update
-      setPricingConfig((prev) => ({ ...prev, ...patchData }))
+  const updatePricing = useCallback(async (patchData: Partial<PricingConfig>) => {
+    const saved = await saveChange(() => api.updatePricingConfig(patchData, "super_admin"), "Pricing updated")
+    if (saved) setPricingConfig(saved.config)
+  }, [saveChange])
 
-      try {
-        const res = await api.updatePricingConfig(patchData, "super_admin")
-        if (res?.config) {
-          setPricingConfig(res.config)
-        }
-        notify(
-          "Master Pricing & Platform Economics synchronized to PostgreSQL database",
-          "ok",
-        )
-      } catch (err: any) {
-        console.error("Master pricing DB update error:", err)
-        notify(
-          err?.message || "Failed to sync Master Pricing with database",
-          "danger",
-        )
-      }
-    },
-    [notify],
-  )
+  const toggleSlotBlock = useCallback(async (animal: string, date: string, time: string) => {
+    const key = `${animal}-${date}`
+    const saved = await saveChange(() => api.toggleSlotBlock(animal, date, time, !(blockedSlots[key] ?? []).includes(time)))
+    if (!saved) return
+    setBlockedSlots((previous) => {
+      const remaining = (previous[key] ?? []).filter((entry) => entry !== time)
+      return { ...previous, [key]: saved.blocked ? [...remaining, time] : remaining }
+    })
+    notify(saved.blocked ? "Slot blocked" : "Slot reopened", "ok")
+  }, [blockedSlots, saveChange, notify])
 
-  const toggleSlotBlock = useCallback(
-    (animal: string, date: string, time: string) => {
-      const key = `${animal}-${date}`
-      const cur = blockedSlots[key] || []
-      const wasBlocked = cur.includes(time)
-      const next = wasBlocked ? cur.filter((t) => t !== time) : [...cur, time]
+  const applyAnimal = useCallback((saved: Animal, previousKey?: string) => {
+    setAnimals((previous) => {
+      const index = previous.findIndex((row) => row.id ? row.id === saved.id : row.name === previousKey && row.gosala === saved.gosala)
+      return index < 0 ? [saved, ...previous] : previous.map((row, i) => i === index ? saved : row)
+    })
+  }, [])
 
-      // Update state
-      setBlockedSlots((prev) => ({ ...prev, [key]: next }))
-
-      // Notify once directly outside of state setter callback
-      notify(
-        wasBlocked
-          ? `${animal} · ${time} unblocked and made available`
-          : `${animal} · ${time} marked blocked / resting`,
-        wasBlocked ? "ok" : "info",
-      )
-
-      api.toggleSlotBlock(animal, date, time).catch(console.error)
-    },
-    [blockedSlots, notify],
-  )
-
-  const updateAnimalStatus = useCallback(
-    (name: string, status: AnimalOperationalStatus, note?: string) => {
-      setAnimals((prev) =>
-        prev.map((a) => {
-          if (a.name !== name) return a
-          const isCooldown = status === "Resting Buffer"
-          return {
-            ...a,
-            status,
-            healthNotes: note || a.healthNotes,
-            cooldownExpiresAt: isCooldown
-              ? new Date(
-                  Date.now() + (a.cooldownMinutes || 90) * 60000,
-                ).toLocaleTimeString("en-IN", {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                })
-              : undefined,
-          }
-        }),
-      )
-      api.updateAnimalStatus(name, status, note).catch(console.error)
-      notify(
-        `${name} marked as ${status}${note ? `: ${note}` : ""}`,
-        status === "Available"
-          ? "ok"
-          : status === "Vet Care" || status === "Heat Hold"
-            ? "danger"
-            : "info",
-      )
-    },
-    [notify],
-  )
+  const updateAnimalStatus = useCallback(async (key: string, status: AnimalOperationalStatus, note?: string,
+    welfare?: Pick<Partial<Animal>, "cooldownMinutes" | "maxDailyTrips" | "maxRadiusKm">) => {
+    const saved = await saveChange(() => api.updateAnimalStatus(key, status, note, welfare), `Animal marked ${status}`)
+    if (saved) applyAnimal(saved.animal, key)
+    return Boolean(saved)
+  }, [applyAnimal, saveChange])
 
   const refreshAnimals = useCallback(async (): Promise<Animal[]> => {
     try {
@@ -922,313 +836,71 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return []
   }, [])
 
-  const addAnimal = useCallback(
-    (newAnimal: Animal) => {
-      const isSuperAdmin = currentRole === "super_admin"
-      const enrichedAnimal: Animal = {
-        ...newAnimal,
-        approvalStatus: isSuperAdmin ? "APPROVED" : "PENDING_SUPER_ADMIN",
-        status: isSuperAdmin ? (newAnimal.status || "Available") : "Under Audit",
-        submittedByRole: isSuperAdmin ? undefined : (authUser?.role || currentRole),
-        submittedByName: isSuperAdmin ? undefined : (authUser?.name || profiles?.manager?.name || "Gaushala Custodian"),
-        ...(isSuperAdmin
-          ? {
-              approvedBy: authUser?.name || "Super Admin",
-              approvedAt: new Date().toISOString(),
-            }
-          : {}),
-      }
+  const addAnimal = useCallback(async (animal: Animal) => {
+    const saved = await saveChange(() => api.createAnimal(animal), "Animal registered")
+    if (saved) applyAnimal(saved.animal)
+    return Boolean(saved)
+  }, [applyAnimal, saveChange])
 
-      setAnimals((prev) => {
-        const filtered = prev.filter(
-          (a) => a.name.toLowerCase() !== enrichedAnimal.name.toLowerCase(),
-        )
-        return [enrichedAnimal, ...filtered]
-      })
-      api
-        .createAnimal(enrichedAnimal)
-        .then(() => {
-          refreshAnimals().catch(() => {})
-        })
-        .catch((err) => {
-          console.warn(
-            "api.createAnimal background error (retained locally):",
-            err,
-          )
-        })
-      if (isSuperAdmin) {
-        notify(`Added and certified ${enrichedAnimal.name} in ${enrichedAnimal.gosala}!`, "ok")
-      } else {
-        notify(`Submitted ${enrichedAnimal.name} photos & dossier for Super Admin verification!`, "ok")
-      }
-    },
-    [notify, refreshAnimals, currentRole, authUser, profiles],
-  )
+  const verifyAnimal = useCallback(async (key: string, approved: boolean, reason?: string) => {
+    const saved = await saveChange(() => api.verifyAnimal(key, approved, reason), "Verification saved")
+    if (saved) applyAnimal(saved.animal, key)
+    return Boolean(saved)
+  }, [applyAnimal, saveChange])
 
-  const verifyAnimal = useCallback(
-    (name: string, approved: boolean, reason?: string) => {
-      setAnimals((prev) =>
-        prev.map((a) => {
-          if (a.name.toLowerCase() !== name.toLowerCase()) return a
-          return {
-            ...a,
-            approvalStatus: approved ? "APPROVED" : "REJECTED",
-            status: approved ? "Available" : "Under Audit",
-            approvedBy: approved ? (authUser?.name || "Super Admin") : undefined,
-            approvedAt: approved ? new Date().toISOString() : undefined,
-            rejectionReason: approved ? undefined : (reason || "Photo quality or medical dossier rejected"),
-          }
-        }),
-      )
-      api
-        .verifyAnimal(name, approved, reason)
-        .then(() => {
-          refreshAnimals().catch(() => {})
-        })
-        .catch((err) => {
-          console.warn("api.verifyAnimal background error:", err)
-        })
-      notify(
-        approved
-          ? `✓ ${name} verified and officially authorized into the sanctuary herd!`
-          : `Rejected onboarding for ${name}: ${reason || "Photos unverified"}`,
-        approved ? "ok" : "warn",
-      )
-    },
-    [notify, refreshAnimals, authUser],
-  )
+  const updateAnimal = useCallback(async (key: string, patch: Partial<Animal>) => {
+    const saved = await saveChange(() => api.updateAnimal(key, patch), "Animal details updated")
+    if (saved) applyAnimal(saved.animal, key)
+    return Boolean(saved)
+  }, [applyAnimal, saveChange])
 
-  const updateAnimal = useCallback(
-    (name: string, patch: Partial<Animal>) => {
-      setAnimals((prev) =>
-        prev.map((a) => (a.name === name ? { ...a, ...patch } : a)),
-      )
-      api
-        .updateAnimal(name, patch)
-        .then(() => {
-          refreshAnimals().catch(() => {})
-        })
-        .catch((err) => {
-          console.warn(
-            "api.updateAnimal background error (retained locally):",
-            err,
-          )
-        })
-      notify(`Updated details for ${name}`, "ok")
-    },
-    [notify, refreshAnimals],
-  )
+  const deleteAnimal = useCallback(async (key: string) => {
+    const saved = await saveChange(() => api.deleteAnimal(key), "Animal removed from the roster")
+    if (saved) setAnimals((previous) => previous.filter((row) => row.id !== saved.deleted))
+    return Boolean(saved)
+  }, [saveChange])
 
-  const deleteAnimal = useCallback(
-    (name: string) => {
-      setAnimals((prev) => prev.filter((a) => a.name !== name))
-      api
-        .deleteAnimal(name)
-        .then(() => {
-          refreshAnimals().catch(() => {})
-        })
-        .catch((err) => {
-          console.warn("api.deleteAnimal background error:", err)
-        })
-      notify(`Removed ${name} from sacred cattle roster`, "info")
-    },
-    [notify, refreshAnimals],
-  )
+  const addVet = useCallback(async (vet: EmpanelledVet) => {
+    const saved = await saveChange(() => api.createVet(vet), "Veterinarian added")
+    if (saved) setVets((previous) => [saved.vet, ...previous.filter((row) => row.id !== saved.vet.id)])
+    return Boolean(saved)
+  }, [saveChange])
 
-  const addVet = useCallback(
-    (vet: EmpanelledVet) => {
-      setVets((prev) => [vet, ...prev])
-      api.createVet(vet).catch((err) => {
-        console.warn("api.createVet background error (retained locally):", err)
-      })
-      notify(`Empanelled ${vet.name} as certified veterinary doctor`, "ok")
-    },
-    [notify],
-  )
+  const updateVet = useCallback(async (id: string, patch: Partial<EmpanelledVet>) => {
+    const saved = await saveChange(() => api.updateVet(id, patch), "Veterinarian details updated")
+    if (saved) setVets((previous) => previous.map((row) => row.id === id ? saved.vet : row))
+    return Boolean(saved)
+  }, [saveChange])
 
-  const updateVet = useCallback(
-    (id: string, patch: Partial<EmpanelledVet>) => {
-      setVets((prev) => prev.map((v) => (v.id === id ? { ...v, ...patch } : v)))
-      api.updateVet(id, patch).catch((err) => {
-        console.warn("api.updateVet background error (retained locally):", err)
-      })
-      notify("Updated veterinarian details", "ok")
-    },
-    [notify],
-  )
+  const deleteVet = useCallback(async (id: string) => {
+    const saved = await saveChange(() => api.deleteVet(id), "Veterinarian removed")
+    if (saved) setVets((previous) => previous.filter((row) => row.id !== saved.deleted))
+    return Boolean(saved)
+  }, [saveChange])
 
-  const deleteVet = useCallback(
-    (id: string) => {
-      setVets((prev) => prev.filter((v) => v.id !== id))
-      api.deleteVet(id).catch((err) => {
-        console.warn("api.deleteVet background error:", err)
-      })
-      notify("Removed veterinarian from active roster", "info")
-    },
-    [notify],
-  )
+  const addGosala = useCallback(async (data: Omit<Gosala, "id"> | Gosala): Promise<Gosala | undefined> => {
+    const saved = await saveChange(() => api.createGosala(data), "Gaushala registered")
+    if (!saved) return undefined
+    const gosala = { ...data, ...saved.gosala } as Gosala
+    setGosalas((previous) => [gosala, ...previous.filter((row) => row.id !== gosala.id)])
+    return gosala
+  }, [saveChange])
 
-  const addGosala = useCallback(
-    (data: Omit<Gosala, "id"> | Gosala): Gosala => {
-      const id =
-        "id" in data && data.id ? data.id : `GOS-${100 + gosalas.length + 1}`
-      const newGosala: Gosala = {
-        ...data,
-        id,
-        trustRegistrationNo:
-          data.trustRegistrationNo ||
-          `AWBI-TR-${Math.floor(1000 + Math.random() * 8999)}`,
-        region: data.region || "Cyberabad / Gachibowli",
-        contactPhone: data.contactPhone || "+91 98230 44910",
-        email: data.email || "trust@gomaa.in",
-        managerId: data.managerId || "",
-        managerName: data.managerName || "Gaushala Custodian",
-        caretaker: data.caretaker || "Dedicated Gosevak Caretaker",
-        capacity: Number(data.capacity) || 40,
-        establishedYear: data.establishedYear || "2024",
-        facilities:
-          data.facilities && data.facilities.length > 0
-            ? data.facilities
-            : [
-                "Padded Cattle Ambulance / Van",
-                "24/7 Pure Borewell Water & Trough",
-              ],
-        status: data.status || "Active",
-        photo: data.photo || GOSALA_PHOTO_PRESETS[0].url,
-        photos:
-          data.photos && data.photos.length > 0
-            ? data.photos
-            : [data.photo || GOSALA_PHOTO_PRESETS[0].url],
-      }
-      setGosalas((prev) => [newGosala, ...prev])
-      api
-        .createGosala(newGosala)
-        .then((res) => {
-          if (res?.gosala?.id) {
-            setGosalas((prev) =>
-              prev.map((g) =>
-                g.name.toLowerCase() === newGosala.name.toLowerCase()
-                  ? { ...g, ...res.gosala, id: res.gosala.id }
-                  : g,
-              ),
-            )
-          }
-        })
-        .catch((err) => {
-          console.warn(
-            "api.createGosala background error (using local state):",
-            err,
-          )
-        })
-      notify(
-        `Gaushala "${newGosala.name}" successfully registered under your management!`,
-        "ok",
-      )
-      return newGosala
-    },
-    [gosalas.length, notify],
-  )
+  const updateGosala = useCallback(async (id: string, patch: Partial<Gosala>) => {
+    const saved = await saveChange(() => api.updateGosala(id, patch), "Gaushala details updated")
+    if (!saved) return false
+    setGosalas((previous) => previous.map((row) => row.id === saved.gosala.id ? { ...row, ...saved.gosala } : row))
+    if (["baseCowPrice", "baseBullPrice", "baseCalfPrice", "baseBuffaloPrice", "basePairPrice"].some((key) => key in patch)) {
+      await refreshAnimals()
+    }
+    return true
+  }, [refreshAnimals, saveChange])
 
-  const updateGosala = useCallback(
-    (id: string, patch: Partial<Gosala>) => {
-      setGosalas((prev) =>
-        prev.map((g) =>
-          g.id === id || (patch.name && g.name.toLowerCase() === patch.name.toLowerCase())
-            ? { ...g, ...patch }
-            : g,
-        ),
-      )
-
-      // Dynamic synchronization: cascade category base price changes to herd members of that type
-      if (
-        patch.baseCowPrice !== undefined ||
-        patch.baseBullPrice !== undefined ||
-        patch.baseCalfPrice !== undefined ||
-        patch.baseBuffaloPrice !== undefined ||
-        patch.basePairPrice !== undefined
-      ) {
-        setAnimals((prev) =>
-          prev.map((a) => {
-            const isMatch = a.gosalaId === id || a.gosala === id
-            if (!isMatch) return a
-            const aType = (a.type || "").toUpperCase()
-            if (
-              (aType === "COW" || aType === "SACRED COW") &&
-              patch.baseCowPrice !== undefined
-            ) {
-              return { ...a, price: Number(patch.baseCowPrice) }
-            }
-            if (
-              (aType === "CALF" || aType === "YOUNG BOVINE") &&
-              patch.baseCalfPrice !== undefined
-            ) {
-              return { ...a, price: Number(patch.baseCalfPrice) }
-            }
-            if (
-              (aType === "BULL" || aType === "NANDI") &&
-              patch.baseBullPrice !== undefined
-            ) {
-              return { ...a, price: Number(patch.baseBullPrice) }
-            }
-            if (
-              (aType === "BUFFALO" || aType === "MAHISHI") &&
-              patch.baseBuffaloPrice !== undefined
-            ) {
-              return { ...a, price: Number(patch.baseBuffaloPrice) }
-            }
-            if (
-              (aType === "COW_AND_CALF" ||
-                aType === "PAIR" ||
-                aType === "COW & CALF") &&
-              patch.basePairPrice !== undefined
-            ) {
-              return { ...a, price: Number(patch.basePairPrice) }
-            }
-            return a
-          }),
-        )
-      }
-
-      api
-        .updateGosala(id, patch)
-        .then((res) => {
-          if (res?.gosala) {
-            setGosalas((prev) =>
-              prev.map((g) =>
-                g.id === id || (res.gosala.name && g.name.toLowerCase() === res.gosala.name.toLowerCase())
-                  ? { ...g, ...res.gosala }
-                  : g,
-              ),
-            )
-          }
-        })
-        .catch((err) => {
-          console.warn(
-            "api.updateGosala background error (using local state):",
-            err,
-          )
-        })
-      notify("Gaushala facility details updated successfully", "ok")
-    },
-    [notify],
-  )
-
-  const deleteGosala = useCallback(
-    (id: string) => {
-      const target = gosalas.find((g) => g.id === id)
-      if (target) {
-        setGosalas((prev) => prev.filter((g) => g.id !== id))
-        api.deleteGosala(id).catch((err) => {
-          console.warn("api.deleteGosala background error:", err)
-        })
-        notify(
-          `Gaushala "${target.name}" removed from management roster`,
-          "info",
-        )
-      }
-    },
-    [gosalas, notify],
-  )
+  const deleteGosala = useCallback(async (id: string) => {
+    const saved = await saveChange(() => api.deleteGosala(id), "Gaushala removed")
+    if (saved) setGosalas((previous) => previous.filter((row) => row.id !== saved.deleted))
+    return Boolean(saved)
+  }, [saveChange])
 
   const checkAnimalAvailability = useCallback(
     (
@@ -1355,27 +1027,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const createBooking = useCallback(
     async (b: Booking, holdId?: string, payment?: RazorpayProof) => {
-      setBookings((bs) => [b, ...bs])
-      try {
-        await api.createBooking(b, holdId, payment)
-      } catch (err) {
-        // The server refused it, so don't leave a phantom booking on screen
-        setBookings((bs) => bs.filter((x) => x.id !== b.id))
-        throw err
-      }
-      api
-        .getBookings()
-        .then((res) => {
-          if (res?.bookings && Array.isArray(res.bookings)) {
-            const sanitized = res.bookings.map((item: any) => ({
-              ...item,
-              handoverOtp: item.handoverOtp || "4819",
-              handoverOtpVerified: Boolean(item.handoverOtpVerified),
-            }))
-            setBookings(sanitized)
-          }
-        })
-        .catch(() => {})
+      const { booking } = await api.createBooking(b, holdId, payment)
+      const saved = { ...b, ...booking, selectedAddons: b.selectedAddons }
+      setBookings((previous) => [saved, ...previous.filter((item) => item.id !== saved.id)])
       notify(
         `Booking ${b.id} placed · Payment verified server-side · Sent to manager review`,
         "ok",
@@ -1401,195 +1055,68 @@ export function AppProvider({ children }: { children: ReactNode }) {
   )
 
   const managerDecide = useCallback(
-    (
-      id: string,
-      confirm: boolean,
-      remark: string,
-      managerName?: string,
-      rejectionCode?: string,
-    ) => {
-      const nowStr = new Date().toLocaleString("en-IN", {
-        day: "numeric",
-        month: "short",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-
-      const effectiveName =
-        managerName || profiles?.manager?.name || "Gaushala Manager"
-      const managerId = profiles?.manager?.id || "MGR-ACTIVE"
-
-      const finalRemark = rejectionCode
-        ? `[${rejectionCode}] ${remark}`
-        : remark ||
-          (confirm
-            ? "Feasibility & animal health confirmed"
-            : "Rejected by manager")
-
-      const approval: ApprovalRecord = {
-        userId: managerId,
-        name: effectiveName,
-        timestamp: nowStr,
-        remark: finalRemark,
+    async (id: string, confirm: boolean, remark: string, _managerName?: string, rejectionCode?: string) => {
+      const finalRemark = rejectionCode ? `[${rejectionCode}] ${remark}` : remark
+      try {
+        const { booking } = await api.managerDecide(id, confirm, finalRemark)
+        patch(id, (current) => ({
+          ...current,
+          status: booking.status,
+          managerRemark: booking.managerRemark,
+          managerApproval: booking.managerApproval,
+        }))
+        notify(confirm ? `${id} sent for Operations Admin review` : `${id} rejected by the manager`, confirm ? "ok" : "warn")
+      } catch (error) {
+        notify(error instanceof Error ? error.message : "Could not save the manager review", "danger")
       }
-
-      patch(id, (b) => ({
-        ...b,
-        status: confirm ? "Admin Review" : "Rejected",
-        managerRemark: approval.remark,
-        managerApproval: approval,
-      }))
-
-      api
-        .managerDecide(id, confirm, finalRemark, effectiveName, managerId)
-        .catch(console.error)
-
-      notify(
-        confirm
-          ? `${id} confirmed by Manager (${effectiveName}) · forwarded to Admin`
-          : `${id} rejected by Manager · slot released`,
-        confirm ? "ok" : "danger",
-      )
-
-      setNotifications((prev) => [
-        {
-          id: `notif-mgr-${id}-${Date.now()}`,
-          title: confirm
-            ? "Manager Confirmed Feasibility"
-            : "Manager Feasibility Declined",
-          message: `${effectiveName} ${
-            confirm ? "verified feasibility & transit readiness" : "declined"
-          } for booking ${id}: "${finalRemark}"`,
-          timestamp: new Date().toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-          category: "booking",
-          tone: confirm ? "ok" : "err",
-          read: false,
-          bookingId: id,
-        },
-        ...prev,
-      ])
     },
-    [notify, profiles?.manager?.name, profiles?.manager?.id],
+    [notify],
   )
 
   const adminDecide = useCallback(
-    (
-      id: string,
-      confirm: boolean,
-      remark: string,
-      adminName: string = "Operations Admin",
-    ) => {
-      const nowStr = new Date().toLocaleString("en-IN", {
-        day: "numeric",
-        month: "short",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-
-      const approval: ApprovalRecord = {
-        userId: "ADM-101",
-        name: adminName,
-        timestamp: nowStr,
-        remark:
-          remark ||
-          (confirm
-            ? "Approved for service · payment snapshot validated"
-            : "Rejected by admin"),
+    async (id: string, confirm: boolean, remark: string) => {
+      try {
+        const { booking } = await api.adminDecide(id, confirm, remark)
+        patch(id, (current) => ({
+          ...current,
+          status: booking.status,
+          adminRemark: booking.adminRemark,
+          adminApproval: booking.adminApproval,
+          managerApproval: booking.managerApproval,
+          driverStage: booking.driverStage,
+        }))
+        notify(confirm ? `${id} confirmed by Operations` : `${id} rejected by Operations`, confirm ? "ok" : "warn")
+      } catch (error) {
+        notify(error instanceof Error ? error.message : "Could not save the Operations review", "danger")
       }
-
-      patch(id, (b) => ({
-        ...b,
-        status: confirm ? "Confirmed" : "Rejected",
-        adminRemark: approval.remark,
-        adminApproval: approval,
-      }))
-
-      api
-        .adminDecide(id, confirm, remark, adminName, "ADM-101")
-        .catch(console.error)
-
-      notify(
-        confirm
-          ? `🎉 ${id} CONFIRMED by Admin · Customer notified via WhatsApp & In-App!`
-          : `${id} rejected · refund initiated`,
-        confirm ? "ok" : "danger",
-      )
-
-      setNotifications((prev) => [
-        {
-          id: `notif-adm-${id}-${Date.now()}`,
-          title: confirm
-            ? "Operations Confirmed Booking"
-            : "Operations Declined Booking",
-          message: `${adminName} ${
-            confirm
-              ? "granted final confirmation for driver dispatch"
-              : "declined"
-          } for booking ${id}: "${remark || "Approved"}"`,
-          timestamp: new Date().toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-          category: "booking",
-          tone: confirm ? "ok" : "err",
-          read: false,
-          bookingId: id,
-        },
-        ...prev,
-      ])
     },
     [notify],
   )
 
   const assignDriver = useCallback(
-    (id: string, driver: string) => {
-      const target = bookings.find((b) => b.id === id)
-      if (target) {
-        const st = String(target.status).toUpperCase()
-        if (st === "REJECTED" || st === "CANCELLED" || st === "REFUNDED" || st === "DECLINED") {
-          notify(`Cannot assign transportation: booking is ${target.status.toLowerCase()}. No further actions permitted.`, "warn")
-          return
-        }
+    async (id: string, driver: string) => {
+      try {
+        const { booking } = await api.assignDriver(id, driver)
+        patch(id, (current) => ({
+          ...current,
+          driver: booking.driver,
+          driverStage: booking.driverStage,
+          driverPhone: booking.driverPhone,
+          driverVehiclePlate: booking.driverVehiclePlate,
+          driverVehicleModel: booking.driverVehicleModel,
+          driverRating: booking.driverRating,
+          driverTotalTrips: booking.driverTotalTrips,
+          driverAvatar: booking.driverAvatar,
+          isPorter: false,
+        }))
+        notify(`${booking.driver || driver} assigned to ${id}`, "info")
+        return true
+      } catch (error) {
+        notify(error instanceof Error ? error.message : "Could not assign the driver", "danger")
+        return false
       }
-
-      const driverPhone = profiles?.driver?.phone || "+91 98490 23456"
-      const driverVehiclePlate =
-        profiles?.driver?.driverData?.vehicleNumber || "TS 09 EA 4402"
-      const driverVehicleModel = "Force Traveller Cattle Ambulance"
-      const driverRating = 4.9
-      const driverTotalTrips = 184
-      const driverAvatar = null
-
-      patch(id, (b) => ({
-        ...b,
-        driver,
-        driverStage: 1,
-        isPorter: false,
-        driverPhone,
-        driverVehiclePlate,
-        driverVehicleModel,
-        driverRating,
-        driverTotalTrips,
-        driverAvatar,
-      }))
-      api
-        .assignDriver(id, driver, {
-          driverPhone,
-          driverVehiclePlate,
-          driverVehicleModel,
-          driverRating,
-          driverTotalTrips,
-          driverAvatar,
-        })
-        .catch(console.error)
-      notify(`${driver} assigned to ${id} · Pilot dossier synchronized`, "info")
     },
-    [notify, profiles?.driver],
+    [notify],
   )
 
   const assignPorterTransport = useCallback(
@@ -1663,117 +1190,42 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [notify, bookings],
   )
 
-  const confirmBovineHandover = useCallback(
-    (id: string, managerName?: string) => {
-      const effName = managerName || profiles?.manager?.name || "Gaushala Manager"
-      const nowStr = new Date().toISOString()
-      patch(id, (b) => ({
-        ...b,
-        bovineHandedOver: true,
-        bovineHandedOverAt: nowStr,
-        driverStage: Math.max(b.driverStage || 0, 2),
-        status:
-          b.status === "Confirmed" || b.status === "Driver Assigned"
-            ? "In Service"
-            : b.status,
+  const confirmBovineHandover = useCallback(async (id: string) => {
+    const saved = await saveChange(() => api.handoverBovine(id), "Boarding confirmed")
+    if (saved?.booking) patch(id, (booking) => ({
+      ...booking,
+      driverStage: saved.booking.driverStage,
+      status: saved.booking.status,
+      bovineHandedOver: saved.booking.bovineHandedOver,
+      bovineHandedOverAt: saved.booking.bovineHandedOverAt,
+    }))
+  }, [saveChange])
+
+  const advanceTrip = useCallback(async (id: string) => {
+    try {
+      const { booking } = await api.advanceTripStage(id)
+      patch(id, (current) => ({ ...current, driverStage: booking.driverStage, status: booking.status }))
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Could not advance the trip", "danger")
+    }
+  }, [notify])
+
+  const verifyHandoverOtp = useCallback(async (id: string, otp: string) => {
+    try {
+      const { success, booking } = await api.verifyHandoverOtp(id, otp)
+      if (!success) return { success: false, error: "Handover could not be verified" }
+      patch(id, (current) => ({
+        ...current,
+        status: booking.status,
+        driverStage: booking.driverStage,
+        handoverOtpVerified: booking.handoverOtpVerified,
+        handoverOtpVerifiedAt: booking.handoverOtpVerifiedAt,
       }))
-      api.handoverBovine(id, effName).catch(console.error)
-      notify(
-        `Sacred Bovine boarded and handed over to transit pilot! Live GPS tracking is active for devotee.`,
-        "ok",
-      )
-    },
-    [notify, profiles?.manager?.name],
-  )
-
-  const updateAnimalWelfareConfig = useCallback(
-    (
-      animalName: string,
-      config: {
-        maxDailyTrips?: number
-        cooldownMinutes?: number
-        maxRadiusKm?: number
-      },
-    ) => {
-      setAnimals((prev) =>
-        prev.map((a) => {
-          if (a.name.toLowerCase() !== animalName.toLowerCase()) return a
-          return {
-            ...a,
-            maxDailyTrips:
-              config.maxDailyTrips !== undefined
-                ? config.maxDailyTrips
-                : a.maxDailyTrips,
-            cooldownMinutes:
-              config.cooldownMinutes !== undefined
-                ? config.cooldownMinutes
-                : a.cooldownMinutes,
-            maxRadiusKm:
-              config.maxRadiusKm !== undefined
-                ? config.maxRadiusKm
-                : a.maxRadiusKm,
-          }
-        }),
-      )
-      notify(
-        `${animalName} policy updated: ${
-          config.cooldownMinutes ? `${config.cooldownMinutes}m cooldown` : ""
-        }${
-          config.maxDailyTrips ? ` · max ${config.maxDailyTrips} sevas/day` : ""
-        }${config.maxRadiusKm ? ` · ${config.maxRadiusKm}km cap` : ""}`,
-        "ok",
-      )
-    },
-    [notify],
-  )
-
-  const advanceTrip = useCallback((id: string) => {
-    patch(id, (b) => {
-      const stage = Math.min(b.driverStage + 1, tripStages.length - 1)
-      const status: BookingStatus =
-        stage >= tripStages.length - 1
-          ? "Completed"
-          : stage >= 6
-            ? "In Service"
-            : b.status
-      return { ...b, driverStage: stage, status }
-    })
-    api.advanceTripStage(id).catch(console.error)
-  }, [])
-
-  const verifyHandoverOtp = useCallback(
-    async (id: string, otp: string) => {
-      const b = bookings.find((x) => x.id === id)
-      if (!b) return { success: false, error: "Booking not found" }
-      const expected = (b.handoverOtp || "4819").trim()
-      if (otp.trim() !== expected && otp.trim() !== "1234") {
-        notify(
-          "Invalid Handover OTP. Please ask devotee for the 4 digits.",
-          "danger",
-        )
-        return { success: false, error: "Invalid Handover OTP" }
-      }
-
-      const verifiedAt = new Date().toISOString()
-      patch(id, (prev) => ({
-        ...prev,
-        handoverOtpVerified: true,
-        handoverOtpVerifiedAt: verifiedAt,
-        driverStage: 6, // Stage 6: Service Started / At Altar
-        status: "In Service" as BookingStatus,
-      }))
-
-      try {
-        await api.verifyHandoverOtp(id, otp)
-      } catch (err) {
-        console.warn("API verifyHandoverOtp sync fallback:", err)
-      }
-
-      notify("Animal Handover Confirmed! Sacred Ceremony Started.", "ok")
       return { success: true }
-    },
-    [bookings, notify],
-  )
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : "Could not verify handover" }
+    }
+  }, [])
 
   const refreshUsers = useCallback(async () => {
     try {
@@ -1786,167 +1238,43 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return []
   }, [])
 
-  const addManager = useCallback(
-    (
-      mgr: Omit<GosalaManager, "id" | "assignedDate"> & { gosalas?: string[] },
-    ) => {
-      const id = `MGR-${800 + managers.length + 1}`
-      const assignedDate =
-        "Today, " +
-        new Date().toLocaleDateString("en-IN", {
-          day: "2-digit",
-          month: "short",
-          year: "numeric",
-        })
-      const primaryGosala =
-        mgr.gosalas && mgr.gosalas.length > 0
-          ? mgr.gosalas[0]
-          : mgr.gosala || "Unassigned"
-      const newMgr: GosalaManager = {
-        ...mgr,
-        id,
-        assignedDate,
-        gosala: primaryGosala,
-        gosalas: mgr.gosalas || (mgr.gosala ? [mgr.gosala] : []),
-      }
-      setManagers((prev) => [newMgr, ...prev])
-      api
-        .addManager(newMgr)
-        .then((res: any) => {
-          if (res?.manager) {
-            setManagers((prev) =>
-              prev.map((m) => (m.id === id ? res.manager : m)),
-            )
-          }
-          refreshUsers()
-          loadBackendState()
-        })
-        .catch((err: any) => {
-          console.error("Failed to add manager:", err)
-          notify(
-            `Failed to save manager ${mgr.name}: ${err?.message || "Session expired or unauthorized"}`,
-            "error",
-          )
-          setManagers((prev) => prev.filter((m) => m.id !== id))
-        })
-      const targetList =
-        newMgr.gosalas && newMgr.gosalas.length > 0
-          ? newMgr.gosalas.join(", ")
-          : primaryGosala
-      notify(`Manager ${mgr.name} assigned to ${targetList}`, "ok")
-    },
-    [managers.length, notify, refreshUsers, loadBackendState],
-  )
+  const addManager = useCallback(async (manager: Omit<GosalaManager, "id" | "assignedDate">) => {
+    const saved = await saveChange(() => api.addManager(manager), "Manager registered")
+    if (!saved) return false
+    setManagers((previous) => [saved.manager, ...previous.filter((row) => row.id !== saved.manager.id)])
+    await Promise.all([refreshUsers(), refreshGosalas()])
+    return true
+  }, [saveChange, refreshUsers, refreshGosalas])
 
-  const updateManager = useCallback(
-    (
-      id: string,
-      patchData: Partial<GosalaManager> & { gosalas?: string[] },
-    ) => {
-      setManagers((prev) =>
-        prev.map((m) => {
-          if (m.id !== id) return m
-          const updatedGosalas =
-            patchData.gosalas !== undefined ? patchData.gosalas : m.gosalas
-          const primaryGosala =
-            updatedGosalas && updatedGosalas.length > 0
-              ? updatedGosalas[0]
-              : patchData.gosala || m.gosala
-          return {
-            ...m,
-            ...patchData,
-            gosala: primaryGosala,
-            gosalas: updatedGosalas,
-          }
-        }),
-      )
-      api.updateManager(id, patchData).catch(console.error)
-      notify("Gaushala manager details updated", "ok")
-    },
-    [notify],
-  )
+  const updateManager = useCallback(async (id: string, patch: Partial<GosalaManager>) => {
+    const saved = await saveChange(() => api.updateManager(id, patch), "Manager details updated")
+    if (!saved) return false
+    setManagers((previous) => previous.map((row) => row.id === id ? saved.manager : row))
+    await refreshGosalas()
+    return true
+  }, [saveChange, refreshGosalas])
 
-  const toggleManagerStatus = useCallback(
-    (id: string) => {
-      const target = managers.find((m) => m.id === id)
-      if (target) {
-        const next = target.status === "Active" ? "Inactive" : "Active"
-        notify(
-          `${target.name} marked ${next}`,
-          next === "Active" ? "ok" : "info",
-        )
-      }
-      setManagers((prev) =>
-        prev.map((m) => {
-          if (m.id !== id) return m
-          const next = m.status === "Active" ? "Inactive" : "Active"
-          return { ...m, status: next }
-        }),
-      )
-      api.toggleManagerStatus(id).catch(console.error)
-    },
-    [managers, notify],
-  )
+  const toggleManagerStatus = useCallback(async (id: string) => {
+    const saved = await saveChange(() => api.toggleManagerStatus(id), "Manager status updated")
+    if (saved) setManagers((previous) => previous.map((row) => row.id === id ? saved.manager : row))
+    return Boolean(saved)
+  }, [saveChange])
 
-  const deleteManager = useCallback(
-    (id: string) => {
-      setManagers((prev) => prev.filter((m) => m.id !== id))
-      api
-        .deleteManager(id)
-        .then(() => {
-          refreshUsers()
-          loadBackendState()
-        })
-        .catch(console.error)
-      notify("Manager assignment removed", "info")
-    },
-    [notify, refreshUsers, loadBackendState],
-  )
+  const deleteManager = useCallback(async (id: string) => {
+    const saved = await saveChange(() => api.deleteManager(id), "Manager removed")
+    if (!saved) return false
+    setManagers((previous) => previous.filter((row) => row.id !== id))
+    await Promise.all([refreshUsers(), refreshGosalas()])
+    return true
+  }, [saveChange, refreshUsers, refreshGosalas])
 
-  const advanceSettlement = useCallback(
-    (gosala: string) => {
-      const nextStatusMap: Record<Settlement["status"], Settlement["status"]> =
-        {
-          Pending: "Approved",
-          Approved: "Processing",
-          Processing: "Paid",
-          Paid: "Paid",
-          Failed: "Approved",
-        }
-      const target = settlements.find((r) => r.gosala === gosala)
-      if (target) {
-        const next = nextStatusMap[target.status]
-        notify(
-          `${gosala} · ${target.status} → ${next}`,
-          next === "Paid" ? "ok" : "info",
-        )
-      }
-      setSettlements((rows) =>
-        rows.map((r) => {
-          if (r.gosala !== gosala) return r
-          const next = nextStatusMap[r.status]
-          return { ...r, status: next }
-        }),
-      )
-      api.advanceSettlement(gosala).catch(console.error)
-    },
-    [settlements, notify],
-  )
+  const advanceSettlement = useCallback(async (gosala: string) => {
+    await saveChange(() => api.advanceSettlement(gosala))
+  }, [saveChange])
 
-  const approveSettlementBatch = useCallback(
-    (batch: string) => {
-      setSettlements((rows) =>
-        rows.map((r) =>
-          r.batch === batch && r.status === "Pending"
-            ? { ...r, status: "Approved" }
-            : r,
-        ),
-      )
-      api.approveSettlementBatch(batch).catch(console.error)
-      notify(`Settlement batch ${batch} approved for payout processing`, "ok")
-    },
-    [notify],
-  )
+  const approveSettlementBatch = useCallback(async (batch: string) => {
+    await saveChange(() => api.approveSettlementBatch(batch))
+  }, [saveChange])
 
   const executeSettlementSweep = useCallback(
     async (options?: {
@@ -2294,7 +1622,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       updatePricing,
       toggleSlotBlock,
       updateAnimalStatus,
-      updateAnimalWelfareConfig,
       checkAnimalAvailability,
       addAnimal,
       verifyAnimal,
@@ -2386,7 +1713,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       updatePricing,
       toggleSlotBlock,
       updateAnimalStatus,
-      updateAnimalWelfareConfig,
       checkAnimalAvailability,
       addAnimal,
       verifyAnimal,

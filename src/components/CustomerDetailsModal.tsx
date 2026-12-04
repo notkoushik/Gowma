@@ -110,7 +110,6 @@ export default function CustomerDetailsModal({
   const assignedDriver =
     logisticsData?.driver || b.driver || "Assigned by Gaushala"
   const totalAmount = paymentData?.totalPaid ?? b.total
-  const handoverOtp = b.handoverOtp || "4819"
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-ink/60 backdrop-blur-sm animate-fade-in overflow-y-auto">
@@ -352,10 +351,7 @@ export default function CustomerDetailsModal({
               </div>
               <div>
                 <div className="font-semibold text-ink text-[12.5px]">
-                  Sacred Animal Handover OTP:{" "}
-                  <span className="font-mono font-bold text-saffron-deep text-[14px] tracking-wider ml-1">
-                    {handoverOtp}
-                  </span>
+                  Animal handover
                 </div>
                 <div className="text-[11px] text-ink-faint">
                   Devotee presents this secret 4-digit code to the driver upon

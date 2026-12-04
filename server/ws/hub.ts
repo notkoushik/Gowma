@@ -1,6 +1,8 @@
 import type { WebSocket } from "ws"
 import type { ClientMessage, ServerMessage, ServerEventType } from "./types.ts"
 import type { JwtPayload } from "../auth/jwt.ts"
+import { canSubscribeTracking, canPublishTelemetry } from "../auth/authorization.ts"
+import { prisma } from "../prisma.ts"
 
 class WebSocketHub {
   private clients = new Map<WebSocket, Set<string>>()
@@ -17,16 +19,13 @@ class WebSocketHub {
       this.isAliveMap.set(ws, true)
     })
 
+    // Process frames in order while a booking subscription is being authorized.
+    let pending = Promise.resolve()
     ws.on("message", (raw) => {
-      try {
-        const msg: ClientMessage = JSON.parse(raw.toString("utf-8"))
-        this.handleMessage(ws, msg)
-      } catch (err: any) {
-        this.send(ws, {
-          event: "ERROR",
-          data: { message: "Invalid JSON frame received", error: err.message },
-        })
-      }
+      pending = pending.then(async () => {
+        if (!this.identities.has(ws)) return
+        await this.handleMessage(ws, JSON.parse(raw.toString("utf-8")))
+      }).catch(() => this.send(ws, { event: "ERROR", data: { message: "Could not process realtime request" } }))
     })
 
     ws.on("close", () => {
@@ -53,19 +52,16 @@ class WebSocketHub {
     this.identities.delete(ws)
   }
 
-  subscribe(ws: WebSocket, channel: string) {
+  async subscribe(ws: WebSocket, channel: string) {
     if (!channel || typeof channel !== "string") return
     const identity = this.identities.get(ws)
-    if (!identity || !this.canAccessChannel(identity, channel)) {
+    if (!identity || !await this.canAccessChannel(identity, channel)) {
       this.send(ws, { event: "ERROR", data: { message: "Unauthorized channel" } })
       return
     }
 
-    let clientSubs = this.clients.get(ws)
-    if (!clientSubs) {
-      clientSubs = new Set<string>()
-      this.clients.set(ws, clientSubs)
-    }
+    const clientSubs = this.clients.get(ws)
+    if (!clientSubs) return
     clientSubs.add(channel)
 
     let chSet = this.channels.get(channel)
@@ -120,14 +116,14 @@ class WebSocketHub {
     }
   }
 
-  private handleMessage(ws: WebSocket, msg: ClientMessage) {
+  private async handleMessage(ws: WebSocket, msg: ClientMessage) {
     switch (msg.action) {
       case "PING":
         this.send(ws, { event: "PONG", data: { timestamp: Date.now() } })
         break
 
       case "SUBSCRIBE":
-        if (msg.channel) this.subscribe(ws, msg.channel)
+        if (msg.channel) await this.subscribe(ws, msg.channel)
         break
 
       case "UNSUBSCRIBE":
@@ -135,7 +131,7 @@ class WebSocketHub {
         break
 
       case "DRIVER_TELEMETRY":
-        if (msg.channel && msg.payload && this.canPublishTelemetry(ws, msg.channel, msg.payload)) {
+        if (msg.channel && msg.payload && await this.canPublishTelemetry(ws, msg.channel, msg.payload)) {
           this.broadcastToChannel(msg.channel, "GPS_TICK", msg.payload)
         }
         break
@@ -148,25 +144,36 @@ class WebSocketHub {
     }
   }
 
-  private canAccessChannel(identity: JwtPayload, channel: string) {
+  private bookingForChannel(channel: string) {
+    return prisma.booking.findUnique({
+      where: { id: channel.slice("channel:booking:".length) },
+      select: { gosalaId: true, customerId: true, driverId: true },
+    })
+  }
+
+  private async canAccessChannel(identity: JwtPayload, channel: string) {
     // Governance authority does not imply live GPS authority. Super Admin
     // connections cannot subscribe to realtime channels by default.
     if (identity.role === "super_admin") return false
-    if (identity.role === "admin") return channel === "channel:admin" || channel.startsWith("channel:booking:")
-    if (identity.role === "manager") {
-      return identity.gosalaNames.some((name) => channel === `channel:gosala:${name}`) || channel.startsWith("channel:booking:")
+    if (channel.startsWith("channel:booking:")) {
+      const booking = await this.bookingForChannel(channel)
+      return !!booking && canSubscribeTracking(identity, booking)
     }
-    if (identity.role === "driver") return channel.startsWith("channel:booking:") || channel === `channel:driver:${identity.name}`
-    if (identity.role === "customer") return channel.startsWith("channel:booking:")
+    if (channel === "channel:animals") return true
+    if (identity.role === "admin") return channel === "channel:admin"
+    if (identity.role === "manager") {
+      return identity.gosalaNames.some((name) => channel === `channel:gosala:${name}`)
+    }
+    if (identity.role === "driver") return channel === `channel:driver:${identity.name}`
     return false
   }
 
-  private canPublishTelemetry(ws: WebSocket, channel: string, payload: any) {
+  private async canPublishTelemetry(ws: WebSocket, channel: string, payload: any) {
     const identity = this.identities.get(ws)
-    return !!identity && (identity.role === "driver" || identity.role === "admin" || identity.role === "super_admin" || identity.role === "manager") &&
-      this.clients.get(ws)?.has(channel) === true &&
-      typeof payload.lat === "number" && typeof payload.lng === "number" &&
-      payload.lat >= -90 && payload.lat <= 90 && payload.lng >= -180 && payload.lng <= 180
+    if (identity?.role !== "driver" || !channel.startsWith("channel:booking:") || !this.clients.get(ws)?.has(channel)) return false
+    if (!Number.isFinite(payload.lat) || !Number.isFinite(payload.lng) || Math.abs(payload.lat) > 90 || Math.abs(payload.lng) > 180) return false
+    const booking = await this.bookingForChannel(channel)
+    return !!booking && canPublishTelemetry(identity, booking)
   }
 
   private send(ws: WebSocket, msg: ServerMessage) {

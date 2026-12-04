@@ -662,7 +662,7 @@ export default function AdminWallet({
                               managerEmail: item.managerEmail,
                               managerId:
                                 item.managerUniqueId || item.managerEmail,
-                              gosalaName: item.gosalaName,
+                              gosalaName: item.gosala.name,
                             })
                             setCreditAmount("2500")
                           }}

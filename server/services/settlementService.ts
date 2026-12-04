@@ -41,7 +41,8 @@ export function computeShares(grossPaise: bigint, taxPaise: bigint, platformBp: 
     throw new LedgerError("Tax cannot exceed the amount paid", "INVALID")
   }
   const adminBp = BP_TOTAL - platformBp - managerBp
-  if (platformBp < 0 || managerBp < 0 || adminBp < 0) {
+  if (!Number.isInteger(platformBp) || !Number.isInteger(managerBp) ||
+      platformBp < 0 || managerBp < 0 || adminBp < 0) {
     throw new LedgerError("Platform and manager percentages cannot add up to more than 100%", "INVALID")
   }
   const net = grossPaise - taxPaise
@@ -77,7 +78,7 @@ function envDelayDays(): number | null {
   return Number.isInteger(n) && n >= 0 && n <= 30 ? n : null
 }
 
-export async function getWalletConfig(db: any = prisma) {
+export async function getWalletConfig(db: Tx = prisma) {
   const row = await db.walletConfig.findUnique({ where: { id: 1 } })
   return {
     platformBp: row?.platformBp ?? DEFAULT_PLATFORM_BP,
@@ -88,13 +89,28 @@ export async function getWalletConfig(db: any = prisma) {
 }
 
 /** Manager share in force for a gaushala: its own approved policy, else the default one. */
-export async function getManagerBpFor(gosalaId: string, db: any = prisma): Promise<{ managerBp: number; policyKey: string; isDefault: boolean }> {
+export async function getManagerBpFor(gosalaId: string, db: Tx = prisma): Promise<{ managerBp: number; policyKey: string; isDefault: boolean }> {
   const own = await db.splitPolicy.findFirst({
     where: { OR: [{ policyKey: gosalaId }, { gosalaId }] },
   })
   if (own) return { managerBp: own.managerBp, policyKey: own.policyKey, isDefault: false }
   const def = await db.splitPolicy.findUnique({ where: { policyKey: "DEFAULT" } })
   return { managerBp: def?.managerBp ?? DEFAULT_MANAGER_BP, policyKey: "DEFAULT", isDefault: true }
+}
+
+export function isFixedCommission(type: string | null | undefined) {
+  return type?.toLowerCase() === "fixed_per_booking" || type?.toLowerCase() === "fixed"
+}
+
+export function getPlatformBpFor(
+  gosala: { commissionType?: string | null; commissionValue?: number | null } | null,
+  defaultPlatformBp: number,
+) {
+  if (isFixedCommission(gosala?.commissionType)) return 0
+  const value = gosala?.commissionValue
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100
+    ? Math.round(value * 100)
+    : defaultPlatformBp
 }
 
 // ---------------------------------------------------------------------------
@@ -108,6 +124,7 @@ export type PaidBooking = {
   customerId: string
   totalAmount: number // whole rupees, tax included
   taxFee: number // whole rupees
+  commissionRupees?: number // amount recorded in the signed booking quote
   paymentProvider?: string | null
   paymentCapturedAt?: Date | null
   createdAt?: Date
@@ -117,36 +134,50 @@ export type PaidBooking = {
  * Puts the customer's money in escrow and records how it will be shared. Safe to call twice
  * for the same booking. Percentages are frozen here, so later policy changes never touch it.
  */
-export async function recordBookingPayment(booking: PaidBooking) {
-  await ensureSystemWallets()
-  const cfg = await getWalletConfig()
-  let platformBp = cfg.platformBp
-  try {
-    const g = await prisma.gosala.findFirst({
-      where: {
-        OR: [
-          ...(booking.gosalaId ? [{ id: booking.gosalaId }] : []),
-          ...(booking.gosalaName ? [{ name: booking.gosalaName }] : []),
-        ],
-      },
-      select: { commissionValue: true },
-    })
-    if (g && g.commissionValue !== null && g.commissionValue !== undefined) {
-      platformBp = Math.round(Number(g.commissionValue) * 100)
-    }
-  } catch {}
-
-  const policy = await getManagerBpFor(booking.gosalaId)
-  const grossPaise = BigInt(Math.round(booking.totalAmount * 100))
-  const taxPaise = BigInt(Math.round(booking.taxFee * 100))
-  const effectiveManagerBp = Math.min(policy.managerBp, Math.max(0, BP_TOTAL - platformBp))
-  const shares = computeShares(grossPaise, taxPaise, platformBp, effectiveManagerBp)
-  const paidAt = booking.paymentCapturedAt ?? booking.createdAt ?? new Date()
-  const source = booking.paymentProvider === "WALLET" ? "WALLET" : "RAZORPAY"
-
-  return runLedgerTx(async (tx) => {
+export async function recordBookingPayment(booking: PaidBooking, transaction?: Tx) {
+  const record = async (tx: Tx) => {
     const existing = await tx.bookingSettlement.findUnique({ where: { bookingId: booking.id } })
     if (existing) return { created: false, settlementId: existing.id }
+
+    const cfg = await getWalletConfig(tx)
+    const policy = await getManagerBpFor(booking.gosalaId, tx)
+    const grossPaise = BigInt(Math.round(booking.totalAmount * 100))
+    const taxPaise = BigInt(Math.round(booking.taxFee * 100))
+    const net = grossPaise - taxPaise
+    if (grossPaise < 0n || taxPaise < 0n || net < 0n) {
+      throw new LedgerError("Tax cannot exceed the amount paid", "INVALID")
+    }
+
+    // Older bookings without a quote snapshot use the current Gaushala settings on import.
+    const gosala = booking.commissionRupees === undefined
+      ? await tx.gosala.findUnique({
+        where: { id: booking.gosalaId },
+        select: { commissionType: true, commissionValue: true },
+      })
+      : null
+    const commissionRupees = booking.commissionRupees ??
+      (isFixedCommission(gosala?.commissionType) ? gosala?.commissionValue ?? 400 : undefined)
+    let shares: Shares
+    if (commissionRupees === undefined) {
+      const platformBp = getPlatformBpFor(gosala, cfg.platformBp)
+      const managerBp = Math.min(policy.managerBp, BP_TOTAL - platformBp)
+      shares = computeShares(grossPaise, taxPaise, platformBp, managerBp)
+    } else {
+      const commissionPaise = BigInt(Math.round(commissionRupees * 100))
+      const platformPaise = commissionPaise < 0n ? 0n : commissionPaise > net ? net : commissionPaise
+      const platformBp = net === 0n ? 0 : Number((platformPaise * BigInt(BP_TOTAL) + net / 2n) / net)
+      const managerBp = Math.min(policy.managerBp, BP_TOTAL - platformBp)
+      const requestedManagerPaise = (net * BigInt(policy.managerBp)) / BigInt(BP_TOTAL)
+      const remainingPaise = net - platformPaise
+      const managerPaise = requestedManagerPaise > remainingPaise ? remainingPaise : requestedManagerPaise
+      shares = {
+        grossPaise, taxPaise, platformPaise, managerPaise, platformBp, managerBp,
+        adminPaise: net - platformPaise - managerPaise,
+        adminBp: BP_TOTAL - platformBp - managerBp,
+      }
+    }
+    const paidAt = booking.paymentCapturedAt ?? booking.createdAt ?? new Date()
+    const source = booking.paymentProvider === "WALLET" ? "WALLET" : "RAZORPAY"
 
     if (grossPaise > 0n) {
       const escrow = await getSystemWallet(tx, "ESCROW")
@@ -184,7 +215,8 @@ export async function recordBookingPayment(booking: PaidBooking) {
       },
     })
     return { created: true, settlementId: row.id }
-  })
+  }
+  return transaction ? record(transaction) : runLedgerTx(record)
 }
 
 /** Records escrow for paid bookings that existed before the wallet system. Super Admin triggers it. */
@@ -208,6 +240,7 @@ export async function backfillSettlements() {
       customerId: b.customerId,
       totalAmount: b.totalAmount,
       taxFee: b.taxFee,
+      commissionRupees: b.commissionSnapshot || b.commissionAmount || (b.commissionPct === 0 ? 0 : undefined),
       paymentProvider: b.paymentProvider,
       paymentCapturedAt: b.paymentCapturedAt,
       createdAt: b.createdAt,
@@ -257,120 +290,37 @@ async function recipientsFor(tx: Tx, gosalaId: string) {
   }
   if (!gosala) throw new LedgerError("Gaushala for this booking no longer exists", "INVALID")
 
-  // Discover candidate Admin IDs
-  const adminCandidateIds: string[] = []
-  if (gosala.adminId) adminCandidateIds.push(gosala.adminId)
-  if (gosala.adminEmail) {
-    const adminUser = await tx.user.findFirst({
-      where: { email: { equals: gosala.adminEmail, mode: "insensitive" } },
-      select: { id: true },
-    })
-    if (adminUser) adminCandidateIds.push(adminUser.id)
+  const metadata = (gosala.metadata && typeof gosala.metadata === "object" ? gosala.metadata : {}) as {
+    adminId?: string
+    governingAdminEmail?: string
+    managerId?: string
+    isActingManager?: boolean
   }
-  if (gosala.metadata && typeof gosala.metadata === "object") {
-    const meta = gosala.metadata as any
-    if (meta.adminId) adminCandidateIds.push(meta.adminId)
-    if (meta.governingAdminEmail) {
-      const adminUser = await tx.user.findFirst({
-        where: { email: { equals: meta.governingAdminEmail, mode: "insensitive" } },
-        select: { id: true },
-      })
-      if (adminUser) adminCandidateIds.push(adminUser.id)
-    }
-  }
-
-  // Filter valid admin IDs from User table (match by id or uniqueId)
-  const validAdminUsers = await tx.user.findMany({
+  const adminId = gosala.adminId || metadata.adminId
+  const adminEmail = gosala.adminEmail || metadata.governingAdminEmail
+  const admin = await tx.user.findFirst({
     where: {
-      OR: [
-        { id: { in: adminCandidateIds } },
-        { uniqueId: { in: adminCandidateIds } },
-      ],
       isActive: true,
+      role: { in: ["OPERATIONS_ADMIN", "SUPER_ADMIN"] },
+      OR: adminId
+        ? [{ id: adminId }, { uniqueId: adminId }]
+        : adminEmail ? [{ email: { equals: adminEmail, mode: "insensitive" } }] : [],
     },
     select: { id: true },
   })
-  let adminIds: string[] = validAdminUsers.map((u) => u.id)
-
-  // Discover candidate Manager IDs
-  const managerCandidateIds: string[] = []
-  if ((gosala as any).managerId) managerCandidateIds.push((gosala as any).managerId)
-  if ((gosala as any).managerEmail) {
-    const mgrUser = await tx.user.findFirst({
-      where: { email: { equals: (gosala as any).managerEmail, mode: "insensitive" } },
-      select: { id: true },
-    })
-    if (mgrUser) managerCandidateIds.push(mgrUser.id)
-  }
 
   const assignments = await tx.gosalaManagerAssignment.findMany({
-    where: { gosalaId: gosala.id, status: "Active" },
-    orderBy: { assignedAt: "asc" },
+    where: { gosalaId: gosala.id, status: "Active", user: { isActive: true, role: "GOSALA_MANAGER" } },
+    orderBy: [{ assignedAt: "asc" }, { userId: "asc" }],
+    select: { userId: true },
   })
-  for (const a of assignments) {
-    if (a.userId) managerCandidateIds.push(a.userId)
+  const managers = assignments.map((assignment) => assignment.userId)
+  if (!managers.length && metadata.isActingManager && admin &&
+      (!metadata.managerId || metadata.managerId === admin.id)) {
+    managers.push(admin.id)
   }
 
-  // Fallback metadata manager
-  if (gosala.metadata && typeof gosala.metadata === "object") {
-    const meta = gosala.metadata as any
-    if (meta.managerId) managerCandidateIds.push(meta.managerId)
-    if (meta.managerName) {
-      const mgrUser = await tx.user.findFirst({
-        where: { name: { equals: meta.managerName, mode: "insensitive" }, role: "GOSALA_MANAGER" },
-        select: { id: true },
-      })
-      if (mgrUser) managerCandidateIds.push(mgrUser.id)
-    }
-  }
-
-  // Filter valid manager IDs from User table (match by id or uniqueId)
-  const validManagerUsers = await tx.user.findMany({
-    where: {
-      OR: [
-        { id: { in: managerCandidateIds } },
-        { uniqueId: { in: managerCandidateIds } },
-      ],
-      isActive: true,
-    },
-    select: { id: true },
-  })
-  let managerIds: string[] = validManagerUsers.map((u) => u.id)
-
-  // If no dedicated manager, admin serves as custodian
-  if (managerIds.length === 0 && adminIds.length > 0) {
-    managerIds = [...adminIds]
-  }
-
-  // If no admin, manager acts as recipient
-  if (adminIds.length === 0 && managerIds.length > 0) {
-    adminIds = [...managerIds]
-  }
-
-  // Ultimate fallback to active platform Admins or Super Admin
-  if (adminIds.length === 0 || managerIds.length === 0) {
-    const fallbackOpsAdmin = await tx.user.findFirst({
-      where: {
-        OR: [
-          { role: { in: ["OPERATIONS_ADMIN", "SUPER_ADMIN"] } },
-          { email: { in: ["superadmin@gomaa.in", "admin@gomaa.in", "opsadmin@gmail.com"] } },
-        ],
-        isActive: true,
-      },
-      orderBy: { createdAt: "asc" },
-      select: { id: true },
-    })
-    if (fallbackOpsAdmin) {
-      if (adminIds.length === 0) adminIds.push(fallbackOpsAdmin.id)
-      if (managerIds.length === 0) managerIds.push(fallbackOpsAdmin.id)
-    }
-  }
-
-  // De-duplicate IDs
-  adminIds = Array.from(new Set(adminIds.filter(Boolean)))
-  managerIds = Array.from(new Set(managerIds.filter(Boolean)))
-
-  return { gosala, admins: adminIds, managers: managerIds }
+  return { gosala, admins: admin ? [admin.id] : [], managers }
 }
 
 /**
@@ -389,22 +339,21 @@ export async function approveSettlement(settlementId: string, actor: Actor, note
         "CONFLICT",
       )
     }
+    if (s.status === "HELD" && s.eligibleAt > new Date()) {
+      throw new LedgerError(`Not ready yet. Eligible from ${s.eligibleAt.toISOString()}`, "CONFLICT")
+    }
     const booking = await tx.booking.findUnique({ where: { id: s.bookingId }, select: { status: true } })
     if (booking && (booking.status === "REJECTED" || booking.status === "CANCELLED")) {
       throw new LedgerError(`Booking was ${booking.status.toLowerCase()}. Refund it instead of releasing it.`, "CONFLICT")
     }
 
     const { gosala, admins, managers } = await recipientsFor(tx, s.gosalaId)
-
-    // Dynamically apply the Super Admin approved split policy for this gaushala
-    const policy = await getManagerBpFor(s.gosalaId, tx)
-    const cfg = await getWalletConfig(tx)
-    let platformBp = s.platformBp || cfg.platformBp
-    if (gosala && (gosala as any).commissionValue !== null && (gosala as any).commissionValue !== undefined) {
-      platformBp = Math.round(Number((gosala as any).commissionValue) * 100)
+    if (s.adminPaise > 0n && !admins.length) {
+      throw new LedgerError("Gaushala has no Operations Admin assigned to receive earnings", "CONFLICT")
     }
-    const effectiveManagerBp = Math.min(policy.managerBp, Math.max(0, BP_TOTAL - platformBp))
-    const currentShares = computeShares(s.grossPaise, s.taxPaise, platformBp, effectiveManagerBp)
+    if (s.managerPaise > 0n && !managers.length) {
+      throw new LedgerError("Gaushala has no active manager assigned to receive earnings", "CONFLICT")
+    }
 
     // Claim the row first across READY_FOR_APPROVAL or HELD
     const claimed = await tx.bookingSettlement.updateMany({
@@ -418,7 +367,7 @@ export async function approveSettlement(settlementId: string, actor: Actor, note
     const platform = await getSystemWallet(tx, "PLATFORM")
     const tax = await getSystemWallet(tx, "TAX")
     const base = { groupId, bookingId: s.bookingId, referenceId: s.bookingId }
-    const entries: EntryInput[] = [
+    const entries: EntryInput[] = s.grossPaise > 0n ? [
       {
         ...base,
         walletId: escrow.id,
@@ -428,22 +377,22 @@ export async function approveSettlement(settlementId: string, actor: Actor, note
         idempotencyKey: `${groupId}:escrow`,
         description: `Released from escrow for ${s.bookingId}`,
       },
-    ]
+    ] : []
     if (s.taxPaise > 0n) {
       entries.push({ ...base, walletId: tax.id, type: "CREDIT", amountPaise: s.taxPaise, purpose: "TAX_COLLECTED", idempotencyKey: `${groupId}:tax`, description: `Tax collected on ${s.bookingId}` })
     }
-    if (currentShares.platformPaise > 0n) {
-      entries.push({ ...base, walletId: platform.id, type: "CREDIT", amountPaise: currentShares.platformPaise, purpose: "PLATFORM_FEE", idempotencyKey: `${groupId}:platform`, description: `Platform commission on ${s.bookingId}` })
+    if (s.platformPaise > 0n) {
+      entries.push({ ...base, walletId: platform.id, type: "CREDIT", amountPaise: s.platformPaise, purpose: "PLATFORM_FEE", idempotencyKey: `${groupId}:platform`, description: `Platform commission on ${s.bookingId}` })
     }
-    for (const [uid, amt] of splitEqually(currentShares.adminPaise, admins)) {
+    for (const [uid, amt] of splitEqually(s.adminPaise, admins)) {
       if (amt <= 0n) continue
       const w = await getUserWallet(tx, uid)
-      entries.push({ ...base, walletId: w.id, type: "CREDIT", amountPaise: amt, purpose: "SETTLEMENT_RELEASE", idempotencyKey: `${groupId}:admin:${uid}`, description: `Admin share (${currentShares.adminBp / 100}%) for ${s.bookingId}`, metadata: { role: "ADMIN", gosala: gosala.name } })
+      entries.push({ ...base, walletId: w.id, type: "CREDIT", amountPaise: amt, purpose: "SETTLEMENT_RELEASE", idempotencyKey: `${groupId}:admin:${uid}`, description: `Admin share (${s.adminBp / 100}%) for ${s.bookingId}`, metadata: { role: "ADMIN", gosala: gosala.name } })
     }
-    for (const [uid, amt] of splitEqually(currentShares.managerPaise, managers)) {
+    for (const [uid, amt] of splitEqually(s.managerPaise, managers)) {
       if (amt <= 0n) continue
       const w = await getUserWallet(tx, uid)
-      entries.push({ ...base, walletId: w.id, type: "CREDIT", amountPaise: amt, purpose: "SETTLEMENT_RELEASE", idempotencyKey: `${groupId}:manager:${uid}`, description: `Manager share (${currentShares.managerBp / 100}%) for ${s.bookingId}`, metadata: { role: "MANAGER", gosala: gosala.name } })
+      entries.push({ ...base, walletId: w.id, type: "CREDIT", amountPaise: amt, purpose: "SETTLEMENT_RELEASE", idempotencyKey: `${groupId}:manager:${uid}`, description: `Manager share (${s.managerBp / 100}%) for ${s.bookingId}`, metadata: { role: "MANAGER", gosala: gosala.name } })
     }
     await postGroup(tx, entries, { balanced: true })
 
@@ -455,12 +404,6 @@ export async function approveSettlement(settlementId: string, actor: Actor, note
         decidedByName: actor.name,
         decidedAt: new Date(),
         decisionNote: note ?? null,
-        managerBp: currentShares.managerBp,
-        adminBp: currentShares.adminBp,
-        platformBp: currentShares.platformBp,
-        managerPaise: currentShares.managerPaise,
-        adminPaise: currentShares.adminPaise,
-        platformPaise: currentShares.platformPaise,
       },
     })
     return { id: s.id, replay: false, releaseGroupId: groupId }
@@ -513,11 +456,16 @@ export async function refundSettlement(settlementId: string, actor: Actor, note:
 // Split policy changes (Admin proposes, Super Admin approves)
 // ---------------------------------------------------------------------------
 
-export async function validateManagerBp(managerBp: number) {
-  if (!Number.isInteger(managerBp) || managerBp < 0) {
-    throw new LedgerError("Manager percentage must be a whole number of basis points (30% = 3000)", "INVALID")
+export async function validateManagerBp(
+  managerBp: number,
+  gosala: { commissionType?: string | null; commissionValue?: number | null } | null = null,
+  db: Tx = prisma,
+) {
+  if (!Number.isInteger(managerBp) || managerBp < 0 || managerBp > BP_TOTAL) {
+    throw new LedgerError("Manager percentage must be between 0% and 100%", "INVALID")
   }
-  const { platformBp } = await getWalletConfig()
+  const cfg = await getWalletConfig(db)
+  const platformBp = getPlatformBpFor(gosala, cfg.platformBp)
   if (platformBp + managerBp > BP_TOTAL) {
     throw new LedgerError(
       `Manager can be at most ${(BP_TOTAL - platformBp) / 100}% because the platform commission is ${platformBp / 100}%`,
@@ -527,9 +475,9 @@ export async function validateManagerBp(managerBp: number) {
 }
 
 export async function requestSplitChange(args: { actor: Actor; gosalaId: string; managerBp: number; reason?: string }) {
-  await validateManagerBp(args.managerBp)
   const gosala = await prisma.gosala.findUnique({ where: { id: args.gosalaId } })
   if (!gosala) throw new LedgerError("Gaushala not found", "INVALID")
+  await validateManagerBp(args.managerBp, gosala)
   const pending = await prisma.splitPolicyRequest.findFirst({ where: { policyKey: gosala.id, status: "PENDING" } })
   if (pending) throw new LedgerError("A change for this gaushala is already waiting for Super Admin approval", "CONFLICT")
   const current = await getManagerBpFor(gosala.id)
@@ -552,8 +500,12 @@ export async function decideSplitChange(requestId: string, actor: Actor, approve
   const req = await prisma.splitPolicyRequest.findUnique({ where: { id: requestId } })
   if (!req) throw new LedgerError("Request not found", "INVALID")
   if (req.status !== "PENDING") throw new LedgerError("This request was already decided", "CONFLICT")
-  if (approve) await validateManagerBp(req.proposedManagerBp)
   return prisma.$transaction(async (tx) => {
+    if (approve) {
+      const gosala = await tx.gosala.findUnique({ where: { id: req.policyKey } })
+      if (!gosala) throw new LedgerError("Gaushala not found", "INVALID")
+      await validateManagerBp(req.proposedManagerBp, gosala, tx)
+    }
     const claimed = await tx.splitPolicyRequest.updateMany({
       where: { id: requestId, status: "PENDING" },
       data: { status: approve ? "APPROVED" : "REJECTED", decidedById: actor.userId, decidedByName: actor.name, decisionNote: note ?? null, decidedAt: new Date() },
@@ -565,33 +517,6 @@ export async function decideSplitChange(requestId: string, actor: Actor, approve
         update: { managerBp: req.proposedManagerBp, approvedById: actor.userId },
         create: { policyKey: req.policyKey, gosalaId: req.gosalaId, managerBp: req.proposedManagerBp, approvedById: actor.userId },
       })
-
-      // Sync all pending settlements for this gaushala to match the newly approved split
-      if (req.gosalaId) {
-        const pendingSettlements = await tx.bookingSettlement.findMany({
-          where: {
-            gosalaId: req.gosalaId,
-            status: { in: ["READY_FOR_APPROVAL", "HELD"] },
-          },
-        })
-        const cfg = await getWalletConfig(tx)
-        for (const s of pendingSettlements) {
-          const platformBp = s.platformBp || cfg.platformBp
-          const effectiveManagerBp = Math.min(req.proposedManagerBp, Math.max(0, BP_TOTAL - platformBp))
-          const shares = computeShares(s.grossPaise, s.taxPaise, platformBp, effectiveManagerBp)
-          await tx.bookingSettlement.update({
-            where: { id: s.id },
-            data: {
-              managerBp: shares.managerBp,
-              adminBp: shares.adminBp,
-              platformBp: shares.platformBp,
-              managerPaise: shares.managerPaise,
-              adminPaise: shares.adminPaise,
-              platformPaise: shares.platformPaise,
-            },
-          })
-        }
-      }
     }
     return { id: requestId, approved: approve }
   })
@@ -599,55 +524,31 @@ export async function decideSplitChange(requestId: string, actor: Actor, approve
 
 /** Super Admin sets a policy directly (they are the approver, so no request is needed). */
 export async function setSplitPolicyDirect(args: { actor: Actor; policyKey: string; managerBp: number }) {
-  await validateManagerBp(args.managerBp)
   const isDefault = args.policyKey === "DEFAULT"
-  if (!isDefault) {
-    const g = await prisma.gosala.findUnique({ where: { id: args.policyKey } })
-    if (!g) throw new LedgerError("Gaushala not found", "INVALID")
-  }
-  const policy = await prisma.splitPolicy.upsert({
+  const gosala = isDefault ? null : await prisma.gosala.findUnique({ where: { id: args.policyKey } })
+  if (!isDefault && !gosala) throw new LedgerError("Gaushala not found", "INVALID")
+  await validateManagerBp(args.managerBp, gosala)
+  return prisma.splitPolicy.upsert({
     where: { policyKey: args.policyKey },
     update: { managerBp: args.managerBp, approvedById: args.actor.userId },
     create: { policyKey: args.policyKey, gosalaId: isDefault ? null : args.policyKey, managerBp: args.managerBp, approvedById: args.actor.userId },
   })
-
-  // Sync all pending settlements if policyKey is a specific gaushala
-  if (!isDefault) {
-    const pendingSettlements = await prisma.bookingSettlement.findMany({
-      where: {
-        gosalaId: args.policyKey,
-        status: { in: ["READY_FOR_APPROVAL", "HELD"] },
-      },
-    })
-    const cfg = await getWalletConfig()
-    for (const s of pendingSettlements) {
-      const platformBp = s.platformBp || cfg.platformBp
-      const effectiveManagerBp = Math.min(args.managerBp, Math.max(0, BP_TOTAL - platformBp))
-      const shares = computeShares(s.grossPaise, s.taxPaise, platformBp, effectiveManagerBp)
-      await prisma.bookingSettlement.update({
-        where: { id: s.id },
-        data: {
-          managerBp: shares.managerBp,
-          adminBp: shares.adminBp,
-          platformBp: shares.platformBp,
-          managerPaise: shares.managerPaise,
-          adminPaise: shares.adminPaise,
-          platformPaise: shares.platformPaise,
-        },
-      })
-    }
-  }
-
-  return policy
 }
 
 /** Platform commission. Refused if it would leave an existing manager share with no room. */
-export async function setPlatformBp(platformBp: number, actor: Actor) {
+export async function setPlatformBp(platformBp: number, actor: Actor, db: Tx = prisma) {
   if (!Number.isInteger(platformBp) || platformBp < 0 || platformBp > BP_TOTAL) {
     throw new LedgerError("Platform percentage must be between 0% and 100%", "INVALID")
   }
-  const policies = await prisma.splitPolicy.findMany()
-  const worst = Math.max(0, ...policies.map((p) => p.managerBp))
+  const policies = await db.splitPolicy.findMany()
+  const overrides = await db.gosala.findMany({
+    where: { id: { in: policies.map((p) => p.gosalaId ?? p.policyKey) }, OR: [
+      { commissionValue: { not: null } }, { commissionType: { in: ["fixed", "FIXED_PER_BOOKING"] } },
+    ] },
+    select: { id: true },
+  })
+  const overrideIds = new Set(overrides.map((g) => g.id))
+  const worst = Math.max(0, ...policies.filter((p) => !overrideIds.has(p.gosalaId ?? p.policyKey)).map((p) => p.managerBp))
   const defaultBp = policies.find((p) => p.policyKey === "DEFAULT")?.managerBp ?? DEFAULT_MANAGER_BP
   const highest = Math.max(worst, defaultBp)
   if (platformBp + highest > BP_TOTAL) {
@@ -656,7 +557,7 @@ export async function setPlatformBp(platformBp: number, actor: Actor) {
       "CONFLICT",
     )
   }
-  return prisma.walletConfig.upsert({
+  return db.walletConfig.upsert({
     where: { id: 1 },
     update: { platformBp, updatedById: actor.userId },
     create: { id: 1, platformBp, updatedById: actor.userId },

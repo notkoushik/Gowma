@@ -168,7 +168,7 @@ export default function GaushalaProfileView({
 
   // Offerings computed list
   const gosalaOfferings: GosalaOfferingItem[] = useMemo(() => {
-    if (gosala.items && gosala.items.length > 0) {
+    if (Array.isArray(gosala.items)) {
       return gosala.items
     }
     return DEFAULT_GOSALA_OFFERINGS
@@ -288,7 +288,7 @@ export default function GaushalaProfileView({
     }
 
     const currentList =
-      gosala.items && gosala.items.length > 0
+      Array.isArray(gosala.items)
         ? gosala.items
         : DEFAULT_GOSALA_OFFERINGS
 
@@ -340,7 +340,7 @@ export default function GaushalaProfileView({
       return
     }
     const currentList =
-      gosala.items && gosala.items.length > 0
+      Array.isArray(gosala.items)
         ? gosala.items
         : DEFAULT_GOSALA_OFFERINGS
 
@@ -365,7 +365,7 @@ export default function GaushalaProfileView({
   const handleConfirmDeleteOffering = () => {
     if (!canManageOfferings || !offeringToDelete) return
     const currentList =
-      gosala.items && gosala.items.length > 0
+      Array.isArray(gosala.items)
         ? gosala.items
         : DEFAULT_GOSALA_OFFERINGS
 

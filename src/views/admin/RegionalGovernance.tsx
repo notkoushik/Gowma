@@ -144,13 +144,6 @@ export default function RegionalGovernance({
   const [adminDesignation, setAdminDesignation] = useState(
     "Regional Operations Officer",
   )
-  // Banking fields
-  const [bankAccountHolder, setBankAccountHolder] = useState("")
-  const [bankName, setBankName] = useState("State Bank of India")
-  const [bankAccountNumber, setBankAccountNumber] = useState("")
-  const [bankIfscCode, setBankIfscCode] = useState("")
-  const [bankUpiId, setBankUpiId] = useState("")
-  const [bankBranch, setBankBranch] = useState("")
   const [adminAssignRegionId, setAdminAssignRegionId] = useState("")
   const [isSubmittingAdmin, setIsSubmittingAdmin] = useState(false)
 
@@ -162,12 +155,6 @@ export default function RegionalGovernance({
   const [migTransferRegion, setMigTransferRegion] = useState(true)
   const [migTermsAccepted, setMigTermsAccepted] = useState(false)
   const [migNotes, setMigNotes] = useState("")
-  // New Admin Bank Updates if editing in wizard
-  const [migTargetBankHolder, setMigTargetBankHolder] = useState("")
-  const [migTargetBankName, setMigTargetBankName] = useState("")
-  const [migTargetBankAccount, setMigTargetBankAccount] = useState("")
-  const [migTargetBankIfsc, setMigTargetBankIfsc] = useState("")
-  const [migTargetBankUpi, setMigTargetBankUpi] = useState("")
   const [isMigrating, setIsMigrating] = useState(false)
   const [showScopeDetails, setShowScopeDetails] = useState(false)
   const [migSuccessCert, setMigSuccessCert] =
@@ -373,15 +360,6 @@ export default function RegionalGovernance({
         password: adminPassword.trim() || undefined,
         department: adminDepartment.trim(),
         designation: adminDesignation.trim(),
-        bankDetails: {
-          accountHolder: bankAccountHolder.trim() || adminName.trim(),
-          bankName: bankName.trim(),
-          accountNumber: bankAccountNumber.trim() || "••••4819",
-          ifscCode: bankIfscCode.trim().toUpperCase() || "SBIN0001042",
-          upiId: bankUpiId.trim() || `${adminEmail.split("@")[0]}@okhdfcbank`,
-          branchName: bankBranch.trim() || "Regional Operations Hub",
-          isVerified: true,
-        },
         assignedRegionId: adminAssignRegionId || undefined,
       })
 
@@ -390,11 +368,6 @@ export default function RegionalGovernance({
       setAdminEmail("")
       setAdminPhone("")
       setAdminPassword("")
-      setBankAccountHolder("")
-      setBankAccountNumber("")
-      setBankIfscCode("")
-      setBankUpiId("")
-      setBankBranch("")
       setAdminAssignRegionId("")
     } catch (err: any) {
       // toast handled in store
@@ -455,35 +428,12 @@ export default function RegionalGovernance({
       operationalAdmins.find((a) => a.id !== sourceId && a.isActive)
     if (candidateTarget) {
       setMigTargetAdminId(candidateTarget.id)
-      setMigTargetBankHolder(
-        candidateTarget.bankDetails?.accountHolder || candidateTarget.name,
-      )
-      setMigTargetBankName(
-        candidateTarget.bankDetails?.bankName || "State Bank of India",
-      )
-      setMigTargetBankAccount(candidateTarget.bankDetails?.accountNumber || "")
-      setMigTargetBankIfsc(candidateTarget.bankDetails?.ifscCode || "")
-      setMigTargetBankUpi(candidateTarget.bankDetails?.upiId || "")
     } else {
       setMigTargetAdminId("")
     }
 
     setMigrationModalOpen(true)
   }
-
-  // Update target bank pre-fill when target admin changes in wizard
-  useEffect(() => {
-    if (migTargetAdminId) {
-      const tgt = operationalAdmins.find((a) => a.id === migTargetAdminId)
-      if (tgt) {
-        setMigTargetBankHolder(tgt.bankDetails?.accountHolder || tgt.name)
-        setMigTargetBankName(tgt.bankDetails?.bankName || "State Bank of India")
-        setMigTargetBankAccount(tgt.bankDetails?.accountNumber || "")
-        setMigTargetBankIfsc(tgt.bankDetails?.ifscCode || "")
-        setMigTargetBankUpi(tgt.bankDetails?.upiId || "")
-      }
-    }
-  }, [migTargetAdminId, operationalAdmins])
 
   // Resolve Source & Target Admin objects for Wizard
   const sourceAdminObj = useMemo(() => {
@@ -532,14 +482,6 @@ export default function RegionalGovernance({
         targetAdminId: migTargetAdminId,
         deactivateSource: migDeactivateSource,
         transferRegion: migTransferRegion,
-        targetBankDetails: {
-          accountHolder: migTargetBankHolder,
-          bankName: migTargetBankName,
-          accountNumber: migTargetBankAccount,
-          ifscCode: migTargetBankIfsc.toUpperCase(),
-          upiId: migTargetBankUpi,
-          isVerified: true,
-        },
         notes: migNotes,
       })
 
@@ -1114,8 +1056,7 @@ export default function RegionalGovernance({
                           {g.name}
                         </span>
                         <Tag
-                          variant={g.status === "Active" ? "ok" : "warn"}
-                          size="xs"
+                          tone={g.status === "Active" ? "ok" : "warn"}
                         >
                           {g.status || "Active"}
                         </Tag>
@@ -1613,94 +1554,7 @@ export default function RegionalGovernance({
                 </div>
               </div>
 
-              {/* Banking & Settlement Profile */}
-              <div className="pt-2 border-t border-line">
-                <span className="font-mono text-[10.5px] font-bold text-ink-faint uppercase tracking-wider block mb-2">
-                  2. Banking Details &amp; Settlement Routing (Required for
-                  Disbursements)
-                </span>
-                <div className="space-y-3 bg-paper/50 p-3.5 rounded border border-line/80">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[11.5px] font-medium text-ink mb-1">
-                        Bank Name
-                      </label>
-                      <select
-                        value={bankName}
-                        onChange={(e) => setBankName(e.target.value)}
-                        className="w-full bg-card border border-line rounded-sm px-2.5 py-1.5 text-[12px] text-ink outline-none"
-                      >
-                        <option value="State Bank of India">
-                          State Bank of India
-                        </option>
-                        <option value="HDFC Bank">HDFC Bank</option>
-                        <option value="ICICI Bank">ICICI Bank</option>
-                        <option value="Axis Bank">Axis Bank</option>
-                        <option value="Punjab National Bank">
-                          Punjab National Bank
-                        </option>
-                        <option value="Bank of Baroda">Bank of Baroda</option>
-                        <option value="Canara Bank">Canara Bank</option>
-                        <option value="Union Bank of India">
-                          Union Bank of India
-                        </option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="block text-[11.5px] font-medium text-ink mb-1">
-                        Account Holder Name
-                      </label>
-                      <input
-                        value={bankAccountHolder || adminName}
-                        onChange={(e) => setBankAccountHolder(e.target.value)}
-                        placeholder="As printed on bank passbook"
-                        className="w-full bg-card border border-line rounded-sm px-2.5 py-1.5 text-[12px] text-ink outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[11.5px] font-medium text-ink mb-1">
-                        Bank Account Number
-                      </label>
-                      <input
-                        value={bankAccountNumber}
-                        onChange={(e) => setBankAccountNumber(e.target.value)}
-                        placeholder="e.g. 910248194420"
-                        className="w-full bg-card border border-line rounded-sm px-2.5 py-1.5 text-[12px] text-ink font-mono outline-none"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11.5px] font-medium text-ink mb-1">
-                        IFSC Code
-                      </label>
-                      <input
-                        value={bankIfscCode}
-                        onChange={(e) =>
-                          setBankIfscCode(e.target.value.toUpperCase())
-                        }
-                        placeholder="e.g. SBIN0001042"
-                        className="w-full bg-card border border-line rounded-sm px-2.5 py-1.5 text-[12px] text-ink font-mono outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11.5px] font-medium text-ink mb-1">
-                      UPI ID for Real-time Settlements
-                    </label>
-                    <input
-                      value={bankUpiId}
-                      onChange={(e) => setBankUpiId(e.target.value)}
-                      placeholder="e.g. admin@okhdfcbank"
-                      className="w-full bg-card border border-line rounded-sm px-2.5 py-1.5 text-[12px] text-ink font-mono outline-none"
-                    />
-                  </div>
-                </div>
-              </div>
+              <p className="text-[12px] text-ink-soft">The new admin can set up a payout account in Wallet.</p>
 
               {/* Territory Assignment */}
               <div className="pt-2 border-t border-line">
@@ -1918,7 +1772,7 @@ export default function RegionalGovernance({
                         <div className="flex justify-between">
                           <span className="text-ink-faint">Current Bank Route:</span>
                           <span className="font-mono text-[10.5px] text-ink-soft truncate max-w-[160px]" title={sourceAdminObj?.bankDetails?.bankName}>
-                            {sourceAdminObj?.bankDetails?.bankName || "SBI"} (••{sourceAdminObj?.bankDetails?.accountNumber?.slice(-4) || "00"})
+                            {sourceAdminObj?.bankDetails?.bankName || "Payout account pending"}
                           </span>
                         </div>
                       </div>
@@ -1980,19 +1834,19 @@ export default function RegionalGovernance({
                         </div>
                         <div className="flex justify-between">
                           <span className="text-ink-faint">New Bank Route:</span>
-                          <span className="font-mono text-[10.5px] text-emerald-900 font-semibold truncate max-w-[160px]" title={migTargetBankName}>
-                            {migTargetBankName} (••{migTargetBankAccount?.slice(-4) || "4819"})
+                          <span className="font-mono text-[10.5px] text-emerald-900 font-semibold truncate max-w-[160px]" title={targetAdminObj?.bankDetails?.bankName}>
+                            {targetAdminObj?.bankDetails?.bankName || "Payout account pending"}
                           </span>
                         </div>
                         <div className="flex justify-between">
                           <span className="text-ink-faint">IFSC Routing:</span>
-                          <span className="font-mono text-[10.5px] text-ink-soft">{migTargetBankIfsc || "SBIN0001042"}</span>
+                          <span className="font-mono text-[10.5px] text-ink-soft">{targetAdminObj?.bankDetails?.accountNumber || "Pending"}</span>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-1.5 text-[11px] text-emerald-800 bg-emerald-100/70 p-2 rounded border border-emerald-200">
                         <CheckCircle2 size={13} className="shrink-0 text-emerald-700" />
-                        <span>Devotee booking payouts will route to this bank</span>
+                        <span>Payouts use the target admin?s wallet account</span>
                       </div>
                     </div>
                   </div>

@@ -1,12 +1,14 @@
-import { describe, it, expect, beforeAll } from "vitest"
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest"
 import request from "supertest"
 import { createTestServer } from "./app.ts"
 import { signJwt } from "../server/auth/jwt.ts"
 import { generateUniqueId } from "../server/auth/authService.ts"
 import type { Server } from "node:http"
+import { prisma } from "../server/prisma.ts"
 
 describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
   let server: Server
+  let previousPlatformBp: number | null | undefined
 
   // Pre-configured cryptographic test tokens for each role hierarchy
   let superAdminToken: string
@@ -17,7 +19,55 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
   let driverToken: string
   let steppedDownSuperAdminToken: string
 
-  beforeAll(() => {
+  beforeAll(async () => {
+    const database = new URL(process.env.DATABASE_URL || "postgresql://invalid")
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(database.hostname) ||
+        !database.searchParams.get("schema")?.includes("test")) {
+      throw new Error("RBAC tests require a disposable local PostgreSQL schema with 'test' in the name")
+    }
+    await prisma.masterPricingConfig.upsert({ where: { id: 1 }, update: { maxRadiusKm: 500 }, create: { id: 1 } })
+    previousPlatformBp = (await prisma.walletConfig.findUnique({ where: { id: 1 } }))?.platformBp ?? null
+    await prisma.walletConfig.upsert({ where: { id: 1 }, update: { platformBp: 2000 }, create: { id: 1, platformBp: 2000 } })
+    for (const account of [
+      { id: "USER-SA-SUPERADMIN", email: "superadmin@example.invalid", name: "Super Admin", role: "SUPER_ADMIN" },
+      { id: "test-ops-east", email: "ops-east@example.invalid", name: "GOMAA Operations", role: "OPERATIONS_ADMIN" },
+      { id: "test-ops-west", email: "ops-west@example.invalid", name: "Admin 1", role: "OPERATIONS_ADMIN" },
+      { id: "USER-MGR-01", email: "manager@example.invalid", name: "Manager 1", role: "GOSALA_MANAGER" },
+      { id: "test-customer-01", email: "customer@example.invalid", name: "Devotee", role: "CUSTOMER" },
+      { id: "test-other-customer", email: "another-customer@example.invalid", name: "Another Devotee", role: "CUSTOMER" },
+    ] as const) {
+      await prisma.user.upsert({ where: { id: account.id }, update: account, create: { ...account, phone: "+91 90000 00000" } })
+    }
+    for (const [id, name, adminId] of [
+      ["test-gosala-01", "Gaushala_01", "test-ops-east"],
+      ["test-gosala-02", "Gaushala_02", "test-ops-east"],
+      ["test-gosala-03", "Gaushala_03", "test-ops-west"],
+    ]) {
+      const values = { name, adminId, commissionValue: null, taxTreatment: "STANDARD_GST", customTaxPct: null, latitude: 17.4, longitude: 78.3, metadata: {} }
+      await prisma.gosala.upsert({
+        where: { id }, update: values,
+        create: { ...values, id, region: "Test", address: "Fixture Street", contactPhone: "0000000000", contactEmail: "gaushala@example.invalid" },
+      })
+    }
+    await prisma.gosalaManagerAssignment.upsert({
+      where: { userId_gosalaId: { userId: "USER-MGR-01", gosalaId: "test-gosala-01" } },
+      update: { status: "Active" },
+      create: { userId: "USER-MGR-01", gosalaId: "test-gosala-01", region: "Test" },
+    })
+    await prisma.animal.upsert({
+      where: { id: "test-seva-cow" }, update: { price: 3500 },
+      create: { id: "test-seva-cow", gosalaId: "test-gosala-01", type: "COW", name: "Test Cow", price: 3500 },
+    })
+    await prisma.gosalaOffering.upsert({
+      where: { id: "test-offering" }, update: {},
+      create: { id: "test-offering", gosalaId: "test-gosala-01", name: "Test Offering", price: 200 },
+    })
+    vi.stubGlobal("fetch", async (input: string) => {
+      const url = new URL(input)
+      if (url.hostname !== "router.project-osrm.org") throw new Error(`Unexpected external request: ${url.hostname}`)
+      const distance = url.pathname.includes("78.55") ? 25000 : 5000
+      return Response.json({ code: "Ok", routes: [{ distance, duration: 600, geometry: { coordinates: [[78.3, 17.4], [78.35, 17.4]] } }] })
+    })
     server = createTestServer()
 
     // 1. Super Admin Captain
@@ -25,7 +75,7 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       userId: "USER-SA-SUPERADMIN",
       uniqueId: "GMA-SA-0001",
       name: "Super Admin",
-      email: "superadmin@gomaa.in",
+      email: "superadmin@example.invalid",
       role: "super_admin",
       dbRole: "SUPER_ADMIN",
       gosalaIds: [],
@@ -35,27 +85,27 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
 
     // 2. Regional Operations Admin 1 (Assigned to Gaushala_01 & Gaushala_02)
     opsAdminToken1 = signJwt({
-      userId: "df236242-0fb5-485c-988c-52336db502be",
+      userId: "test-ops-east",
       uniqueId: "GMA-OPS-0104",
       name: "GOMAA Operations",
-      email: "gomaa052026@gmail.com",
+      email: "ops-east@example.invalid",
       role: "admin",
       dbRole: "OPERATIONS_ADMIN",
-      adminId: "df236242-0fb5-485c-988c-52336db502be",
-      gosalaIds: ["6e187fdc-aab8-42e4-9370-8f607a7830f9", "d25c8f21-b5c5-4119-81b0-a0f7f7273911"],
+      adminId: "test-ops-east",
+      gosalaIds: ["test-gosala-01", "test-gosala-02"],
       gosalaNames: ["Gaushala_01", "Gaushala_02"],
     })
 
     // 3. Regional Operations Admin 2 (Assigned to Gaushala_03 only)
     opsAdminToken2 = signJwt({
-      userId: "c1076b48-1898-4cda-852a-73d108a5c30b",
+      userId: "test-ops-west",
       uniqueId: "GMA-OPS-0101",
       name: "Admin_1",
-      email: "alt.yq-fs88dj2@yopmail.com",
+      email: "ops-west@example.invalid",
       role: "admin",
       dbRole: "OPERATIONS_ADMIN",
-      adminId: "c1076b48-1898-4cda-852a-73d108a5c30b",
-      gosalaIds: ["c2b8b8de-0eef-43a8-b8c5-f98c8e1e9e09"],
+      adminId: "test-ops-west",
+      gosalaIds: ["test-gosala-03"],
       gosalaNames: ["Gaushala_03"],
     })
 
@@ -64,19 +114,19 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       userId: "USER-MGR-01",
       uniqueId: "GMA-MGR-0101",
       name: "Manager 1",
-      email: "manager1@gomaa.in",
+      email: "manager@example.invalid",
       role: "manager",
       dbRole: "GOSALA_MANAGER",
-      gosalaIds: ["6e187fdc-aab8-42e4-9370-8f607a7830f9"],
+      gosalaIds: ["test-gosala-01"],
       gosalaNames: ["Gaushala_01"],
     })
 
     // 5. Devotee Customer
     customerToken = signJwt({
-      userId: "f83d42a8-4dd7-42ff-bbc2-1381f39c8064",
+      userId: "test-customer-01",
       uniqueId: "GMA-DEV-0223",
       name: "Devotee (devpulseorg)",
-      email: "devpulseorg@gmail.com",
+      email: "customer@example.invalid",
       role: "customer",
       dbRole: "CUSTOMER",
       gosalaIds: [],
@@ -85,10 +135,10 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
 
     // 6. Transit Driver
     driverToken = signJwt({
-      userId: "ccc0e044-0b2d-4ee4-b13a-9bf7894d8ae3",
+      userId: "test-driver-01",
       uniqueId: "GMA-DRV-3001",
       name: "Sunil Pawar (Transit Pilot)",
-      email: "driver@gomaa.in",
+      email: "driver@example.invalid",
       role: "driver",
       dbRole: "DRIVER",
       gosalaIds: [],
@@ -100,7 +150,7 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       userId: "USER-SA-SUPERADMIN",
       uniqueId: "GMA-SA-0001",
       name: "Super Admin",
-      email: "superadmin@gomaa.in",
+      email: "superadmin@example.invalid",
       role: "admin",
       dbRole: "OPERATIONS_ADMIN",
       originalRole: "super_admin",
@@ -110,6 +160,16 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       gosalaIds: [],
       gosalaNames: [],
     })
+  })
+
+  afterAll(async () => {
+    vi.unstubAllGlobals()
+    if (previousPlatformBp === null) {
+      await prisma.walletConfig.deleteMany({ where: { id: 1 } })
+    } else if (previousPlatformBp !== undefined) {
+      await prisma.walletConfig.update({ where: { id: 1 }, data: { platformBp: previousPlatformBp } })
+    }
+    await prisma.$disconnect()
   })
 
   // ===========================================================================
@@ -144,7 +204,7 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       expect(res.status).toBe(200)
       expect(res.body.ok).toBe(true)
       expect(res.body.user.role).toBe("super_admin")
-      expect(res.body.user.email).toBe("superadmin@gomaa.in")
+      expect(res.body.user.email).toBe("superadmin@example.invalid")
       expect(res.body.user.uniqueId).toBe("GMA-SA-0001")
       expect(res.body.user.uniqueId).toMatch(/^GMA-SA-/)
     })
@@ -156,7 +216,7 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       expect(res.status).toBe(200)
       expect(res.body.ok).toBe(true)
       expect(res.body.user.role).toBe("admin")
-      expect(res.body.user.email).toBe("gomaa052026@gmail.com")
+      expect(res.body.user.email).toBe("ops-east@example.invalid")
       expect(res.body.user.uniqueId).toBe("GMA-OPS-0104")
       expect(res.body.user.uniqueId).toMatch(/^GMA-OPS-/)
     })
@@ -168,7 +228,7 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       expect(res.status).toBe(200)
       expect(res.body.ok).toBe(true)
       expect(res.body.user.role).toBe("manager")
-      expect(res.body.user.email).toBe("manager1@gomaa.in")
+      expect(res.body.user.email).toBe("manager@example.invalid")
       expect(res.body.user.uniqueId).toBe("GMA-MGR-0101")
       expect(res.body.user.uniqueId).toMatch(/^GMA-MGR-/)
     })
@@ -235,21 +295,19 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       expect(res.body.users.length).toBeGreaterThan(0)
     })
 
-    it("strictly blocks Operations Admin from reading the global user directory (HTTP 403)", async () => {
-      const res = await request(server)
-        .get("/api/users")
-        .set("Authorization", `Bearer ${opsAdminToken1}`)
-      expect(res.status).toBe(403)
-      expect(res.body.ok).toBe(false)
-      expect(res.body.error).toMatch(/Insufficient privileges/i)
+    it("limits the Operations Admin directory to their portfolio", async () => {
+      const res = await request(server).get("/api/users").set("Authorization", `Bearer ${opsAdminToken1}`)
+      expect(res.status).toBe(200)
+      const ids = res.body.users.map((user: { id: string }) => user.id)
+      expect(ids).toContain("USER-MGR-01")
+      expect(ids).not.toContain("USER-SA-SUPERADMIN")
+      expect(ids).not.toContain("test-ops-west")
     })
 
-    it("strictly blocks Gaushala Manager from reading the user directory (HTTP 403)", async () => {
-      const res = await request(server)
-        .get("/api/users")
-        .set("Authorization", `Bearer ${managerToken}`)
-      expect(res.status).toBe(403)
-      expect(res.body.ok).toBe(false)
+    it("limits the manager directory to their own account and assigned customers and drivers", async () => {
+      const res = await request(server).get("/api/users").set("Authorization", `Bearer ${managerToken}`)
+      expect(res.status).toBe(200)
+      expect(res.body.users.map((user: { id: string }) => user.id)).toEqual(["USER-MGR-01"])
     })
 
     it("strictly blocks Devotee/Customer from reading the user directory (HTTP 403)", async () => {
@@ -268,7 +326,7 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       expect(res.body.ok).toBe(false)
     })
 
-    it("strictly blocks Operations Admin from creating a user via POST /api/users (HTTP 403)", async () => {
+    it("blocks Operations Admin from creating another Operations Admin (HTTP 403)", async () => {
       const res = await request(server)
         .post("/api/users")
         .set("Authorization", `Bearer ${opsAdminToken1}`)
@@ -276,8 +334,8 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
           name: "Rogue User Creation",
           email: "rogue@gomaa.test",
           phone: "+91 99999 88888",
-          role: "customer",
-          password: "RoguePassword123!",
+          role: "admin",
+          password: "TestPassword123!",
         })
       expect(res.status).toBe(403)
       expect(res.body.ok).toBe(false)
@@ -373,7 +431,7 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       }
     })
 
-    it("GET /api/gosalas strictly isolates Gaushala_01 and Gaushala_02 to Operations Admin 1 (gomaa052026@gmail.com)", async () => {
+    it("GET /api/gosalas strictly isolates Gaushala_01 and Gaushala_02 to Operations Admin 1 (ops-east@example.invalid)", async () => {
       const res = await request(server)
         .get("/api/gosalas")
         .set("Authorization", `Bearer ${opsAdminToken1}`)
@@ -385,7 +443,7 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
       expect(names).not.toContain("Gaushala_03")
     })
 
-    it("GET /api/gosalas strictly isolates Gaushala_03 to Operations Admin 2 (alt.yq-fs88dj2@yopmail.com)", async () => {
+    it("GET /api/gosalas strictly isolates Gaushala_03 to Operations Admin 2 (ops-west@example.invalid)", async () => {
       const res = await request(server)
         .get("/api/gosalas")
         .set("Authorization", `Bearer ${opsAdminToken2}`)
@@ -457,7 +515,7 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
           capacity: testCapacity,
           trustRegistrationNo: testTrustNo,
           visitingHours: testVisitingHours,
-          contactEmail: "gomaa052026@gmail.com",
+          contactEmail: "ops-east@example.invalid",
         })
       expect(res.status).toBe(200)
       expect(res.body.ok).toBe(true)
@@ -517,152 +575,182 @@ describe("GOMAA Sovereign RBAC & 80/20 Platform Economics Suite", () => {
   // ===========================================================================
   // SECTION 5: RUGGED 80/20 PLATFORM ECONOMICS & PAYSLIP SPLITTING
   // ===========================================================================
-  describe("5. 80/20 Platform Economics & Payslip Splitting Invariants", () => {
-    it("calculates exact 80/20 split for baseline standard seva (₹3,500 base)", async () => {
-      const res = await request(server)
+  describe("5. Server-authoritative booking quotes", () => {
+    function quote(input: Record<string, unknown> = {}) {
+      return request(server)
         .post("/api/pricing/calculate")
         .set("Authorization", `Bearer ${customerToken}`)
         .send({
-          baseRate: 3500,
+          gosalaId: "test-gosala-01",
+          animal: "test-seva-cow",
           durationMin: 60,
-          distanceKm: 5, // 5km is within free limit
-          addonsCost: 0,
-          discount: 0,
-          commissionPct: 20,
-          taxPct: 12,
+          destinationLat: 17.4,
+          destinationLng: 78.35,
+          ...input,
         })
+    }
 
+    it("quotes baseline seva and ignores client-supplied rates", async () => {
+      const res = await quote({ baseRate: 1, commissionPct: 99, taxPct: 0, distanceKm: 500 })
       expect(res.status).toBe(200)
-      const data = res.body
-
-      // 1. Line item checks
-      expect(data.base).toBe(3500)
-      expect(data.extraTime).toBe(0)
-      expect(data.transport).toBe(0)
-      expect(data.addons).toBe(0)
-      expect(data.discount).toBe(0)
-
-      // 2. Tax check: 12% of ₹3500 = ₹420
-      expect(data.tax).toBe(420)
-
-      // 3. Devotee total check: ₹3500 + ₹420 = ₹3920
-      expect(data.total).toBe(3920)
-
-      // 4. Seva fee splitting:
-      // Commission (20% of ₹3500) = ₹700
-      expect(data.commission).toBe(700)
-      expect(data.commissionPct).toBe(20)
-
-      // Gaushala Net Payable (80% of ₹3500) = ₹2800
-      expect(data.gosalaPayable).toBe(2800)
-
-      // Rugged Invariant: Zero leakage between platform commission and sanctuary payable
-      expect(data.commission + data.gosalaPayable).toBe(3500)
+      expect(res.body).toMatchObject({ base: 3500, transport: 0, tax: 420, total: 3920, commission: 700, commissionPct: 20, gosalaPayable: 2800 })
     })
 
-    it("accurately handles extended time, chargeable distance, and 100% pass-through transport", async () => {
-      const res = await request(server)
-        .post("/api/pricing/calculate")
-        .set("Authorization", `Bearer ${customerToken}`)
-        .send({
-          baseRate: 3500,
-          durationMin: 120,
-          extraUnitMin: 30,
-          extraUnitRate: 500,
-          distanceKm: 25,
-          freeKm: 5,
-          perKm: 50,
-          addonsCost: 200,
-          discount: 100,
-          commissionPct: 20,
-          taxPct: 12,
-        })
-
+    it("adds time, road transport and offerings at their persisted rates", async () => {
+      const res = await quote({ durationMin: 120, destinationLng: 78.55, selectedAddons: [{ id: "test-offering", qty: 1 }] })
       expect(res.status).toBe(200)
-      const data = res.body
-
-      expect(data.base).toBe(3500)
-      expect(data.extraTime).toBe(1000)
-      expect(data.transport).toBe(1000)
-      expect(data.addons).toBe(200)
-      expect(data.discount).toBe(100)
-      expect(data.tax).toBe(672)
-      expect(data.total).toBe(6272)
-
-      expect(data.commission).toBe(900)
-      expect(data.gosalaPayable).toBe(4800)
-
-      // Total untaxed disbursement breakdown:
-      // (Commission 900) + (Gosala Net 4800) - (Discount 100) = 5600 (Exact subtotal before tax)
-      expect(data.commission + data.gosalaPayable - data.discount).toBe(5600)
+      expect(res.body).toMatchObject({ base: 3500, extraTime: 1000, transport: 1000, addons: 200, discount: 0, tax: 684, total: 6384, commission: 900, gosalaPayable: 4800 })
     })
 
-    it("supports custom commission tiers (e.g. 15% subsidized rate) with 100 - X exact split", async () => {
-      const res = await request(server)
-        .post("/api/pricing/calculate")
-        .set("Authorization", `Bearer ${customerToken}`)
-        .send({
-          baseRate: 4000,
-          durationMin: 60,
-          distanceKm: 5,
-          commissionPct: 15,
-          taxPct: 12,
-        })
-
+    it("uses an approved commission override", async () => {
+      await prisma.gosala.update({ where: { id: "test-gosala-01" }, data: { commissionValue: 15 } })
+      await prisma.animal.update({ where: { id: "test-seva-cow" }, data: { price: 4000 } })
+      const res = await quote()
       expect(res.status).toBe(200)
-      const data = res.body
-
-      // 15% of 4000 = 600
-      expect(data.commission).toBe(600)
-      // 85% of 4000 = 3400
-      expect(data.gosalaPayable).toBe(3400)
-      // Invariant: Zero penny loss
-      expect(data.commission + data.gosalaPayable).toBe(4000)
+      expect(res.body).toMatchObject({ commission: 600, gosalaPayable: 3400 })
     })
 
-    it("supports Section 80G Tax Exemption (0% GST) for certified Gaushalas", async () => {
-      const res = await request(server)
-        .post("/api/pricing/calculate")
-        .set("Authorization", `Bearer ${customerToken}`)
-        .send({
-          baseRate: 5000,
-          durationMin: 60,
-          distanceKm: 5,
-          commissionPct: 20,
-          taxPct: 0, // 80G tax exempt
-        })
-
+    it("uses the stored tax treatment and commission when both apply", async () => {
+      await prisma.gosala.update({ where: { id: "test-gosala-01" }, data: { commissionValue: null, taxTreatment: "SECTION_80G_EXEMPT" } })
+      await prisma.animal.update({ where: { id: "test-seva-cow" }, data: { price: 5000 } })
+      const res = await quote()
       expect(res.status).toBe(200)
-      const data = res.body
-
-      expect(data.tax).toBe(0)
-      expect(data.total).toBe(5000)
-      expect(data.commission).toBe(1000)
-      expect(data.gosalaPayable).toBe(4000)
-      expect(data.commission + data.gosalaPayable).toBe(5000)
+      expect(res.body).toMatchObject({ tax: 0, total: 5000, commission: 1000, gosalaPayable: 4000 })
     })
 
-    it("guarantees mathematical precision and zero fractional penny leakage across high-volume seva amounts", async () => {
-      // Test 10 distinct amounts and verify commission + gosalaPayable always strictly equals gross - transport
-      const testAmounts = [1500, 2750, 3333, 4999, 7500, 10000, 25000, 50000, 75555, 100000]
-
-      for (const amount of testAmounts) {
-        const res = await request(server)
-          .post("/api/pricing/calculate")
-          .set("Authorization", `Bearer ${customerToken}`)
-          .send({
-            baseRate: amount,
-            durationMin: 60,
-            distanceKm: 5,
-            commissionPct: 20,
-            taxPct: 18,
-          })
-
+    it("conserves the quoted amount across a range of prices", async () => {
+      await prisma.gosala.update({ where: { id: "test-gosala-01" }, data: { commissionValue: null, taxTreatment: "STANDARD_GST", customTaxPct: 18 } })
+      for (const amount of [1500, 2750, 3333, 4999, 7500, 10000, 25000, 50000, 75555, 100000]) {
+        await prisma.animal.update({ where: { id: "test-seva-cow" }, data: { price: amount } })
+        const res = await quote()
         expect(res.status).toBe(200)
-        const d = res.body
-        expect(d.commission + d.gosalaPayable).toBe(amount)
-        expect(d.total).toBe(Math.round(amount * 1.18))
+        expect(res.body.commission + res.body.gosalaPayable).toBe(amount)
+        expect(res.body.total).toBe(amount + Math.round(amount * 0.18))
       }
+    })
+  })
+
+  describe("Persisted operations and isolation", () => {
+    const staff = () => `Bearer ${managerToken}`
+    const customer = () => `Bearer ${customerToken}`
+    const superAdmin = () => `Bearer ${superAdminToken}`
+
+    it("persists operational hubs and deduplicates a repeated registration", async () => {
+      const hub = { state: "Telangana", city: "Hyderabad", name: `Module hub ${crypto.randomUUID()}`, lat: 17.4, lng: 78.3 }
+      const first = await request(server).post("/api/hubs").set("Authorization", superAdmin()).send(hub)
+      const repeat = await request(server).post("/api/hubs").set("Authorization", superAdmin()).send(hub)
+      expect(first.status).toBe(201)
+      expect(repeat.body.hub.id).toBe(first.body.hub.id)
+      const saved = await prisma.operationalHubRecord.findUniqueOrThrow({ where: { id: first.body.hub.id } })
+      expect(saved.data).toMatchObject({ name: hub.name })
+      const listed = await request(server).get("/api/hubs")
+      expect(listed.body.hubs).toContainEqual(expect.objectContaining({ id: saved.id }))
+    })
+
+    it("edits the signed-in account and rejects cross-role profile access", async () => {
+      const updated = await request(server).put("/api/profiles/customer").set("Authorization", customer())
+        .send({ id: "test-other-customer", name: "Updated Devotee", customerData: { city: "Hyderabad" } })
+      expect(updated.status).toBe(200)
+      expect(updated.body.profile.id).toBe("test-customer-01")
+      const fresh = await request(server).get("/api/profiles").set("Authorization", customer())
+      expect(Object.keys(fresh.body.profiles)).toEqual(["customer"])
+      expect(fresh.body.profiles.customer.customerData.city).toBe("Hyderabad")
+      expect((await prisma.user.findUniqueOrThrow({ where: { id: "test-other-customer" } })).name).toBe("Another Devotee")
+      expect((await request(server).get("/api/profiles/admin").set("Authorization", customer())).status).toBe(403)
+    })
+
+    it("rolls back manager provisioning if the Gaushala cannot be registered", async () => {
+      const email = `manager-${crypto.randomUUID()}@example.invalid`
+      const attempted = await request(server).post("/api/gosalas").set("Authorization", superAdmin())
+        .send({ name: "Gaushala_01", region: "Test", address: "Fixture Street",
+          newManager: { name: "Pending Manager", email, password: "FixturePassword123" } })
+      expect(attempted.status).toBe(409)
+      expect(await prisma.user.count({ where: { email } })).toBe(0)
+      const registered = await request(server).post("/api/gosalas").set("Authorization", superAdmin())
+        .send({ name: `Fixture shelter ${crypto.randomUUID()}`, region: "Test", address: "Fixture Street",
+          newManager: { name: "Pending Manager", email, password: "FixturePassword123" } })
+      expect(registered.status).toBe(201)
+      expect(registered.body.gosala.metadata.newManager).toBeUndefined()
+      expect(await prisma.gosalaManagerAssignment.count({ where: { gosalaId: registered.body.gosala.id } })).toBe(1)
+      const manager = await prisma.user.findUniqueOrThrow({ where: { email } })
+      const wallet = await prisma.wallet.create({ data: { userId: manager.id, kind: "USER" } })
+      const archived = await request(server).delete(`/api/managers/${manager.id}`).set("Authorization", superAdmin())
+      expect(archived.status).toBe(200)
+      expect((await prisma.user.findUniqueOrThrow({ where: { email } })).isActive).toBe(false)
+      expect(await prisma.wallet.count({ where: { id: wallet.id } })).toBe(1)
+      expect(await prisma.gosalaManagerAssignment.count({ where: { userId: manager.id, status: "Inactive" } })).toBe(1)
+    })
+
+    it("persists herd approval and operational policy with Gaushala scoping", async () => {
+      const name = `Module cow ${crypto.randomUUID()}`
+      const input = { name, gosalaId: "test-gosala-01", type: "Buffalo", price: 3600 }
+      const created = await request(server).post("/api/animals").set("Authorization", staff()).send(input)
+      expect(created.status).toBe(201)
+      expect(created.body.animal).toMatchObject({ status: "Under Audit", type: "Buffalo" })
+      expect((await request(server).post("/api/animals").set("Authorization", staff()).send(input)).status).toBe(409)
+      expect((await request(server).post("/api/animals").set("Authorization", staff()).send({ ...input, gosalaId: "test-gosala-03" })).status).toBe(403)
+      const { id } = created.body.animal
+      const approval = await request(server).post(`/api/animals/${id}/verify`).set("Authorization", superAdmin()).send({ approved: true })
+      expect(approval.status).toBe(200)
+      const changed = await request(server).post(`/api/animals/${id}/status`).set("Authorization", staff())
+        .send({ status: "Vet Care", reason: "Welfare check", maxDailyTrips: 1, cooldownMinutes: 120 })
+      expect(changed.status).toBe(200)
+      const fresh = await request(server).get("/api/animals").set("Authorization", staff())
+      expect(fresh.body.animals.find((row: { id: string }) => row.id === id))
+        .toMatchObject({ approvalStatus: "APPROVED", status: "Vet Care", maxDailyTrips: 1, healthNotes: "Welfare check" })
+      const available = await request(server).get("/api/availability").query({ animal: id, date: "17 Mar 2032", time: "10:00" })
+      expect(available.body.available).toBe(false)
+      expect((await request(server).delete(`/api/animals/${id}`).set("Authorization", customer())).status).toBe(403)
+    })
+
+    it("uses manual blocks consistently in availability and checkout holds", async () => {
+      const slot = { animal: "test-seva-cow", date: "17 Mar 2032", time: "10:00" }
+      await request(server).post("/api/slots/toggle-block").set("Authorization", staff()).send({ ...slot, blocked: false })
+      for (const time of [slot.time, "10:00 AM"]) {
+        const result = await request(server).post("/api/slots/toggle-block").set("Authorization", staff()).send({ ...slot, time, blocked: true })
+        expect(result.body.blocked).toBe(true)
+      }
+      expect(await prisma.animalScheduleBlock.count({ where: { animalId: slot.animal, date: slot.date } })).toBe(1)
+      const available = await request(server).get("/api/availability").query(slot)
+      expect(available.body).toMatchObject({ available: false, status: "Blocked" })
+      const hold = await request(server).post("/api/hold").set("Authorization", customer()).send({ ...slot, start: slot.time, durationMin: 60 })
+      expect(hold.status).toBe(409)
+      const reopened = await request(server).post("/api/slots/toggle-block").set("Authorization", staff()).send({ ...slot, blocked: false })
+      expect(reopened.body.blocked).toBe(false)
+      expect((await request(server).get("/api/availability").query(slot)).body.available).toBe(true)
+    })
+
+    it("prevents a veterinary registration number from overwriting another Gaushala's record", async () => {
+      const regNo = `QA-${crypto.randomUUID()}`
+      const created = await request(server).post("/api/vets").set("Authorization", staff())
+        .send({ name: "Dr. Original", regNo, gosalaId: "test-gosala-01" })
+      expect(created.status).toBe(201)
+      const attempted = await request(server).post("/api/vets").set("Authorization", `Bearer ${opsAdminToken2}`)
+        .send({ name: "Dr. Replacement", regNo, gosalaId: "test-gosala-03" })
+      expect(attempted.status).toBe(409)
+      expect((await prisma.empanelledVet.findUniqueOrThrow({ where: { regNo } })).name).toBe("Dr. Original")
+    })
+
+    it("uses the saved Gaushala offering catalog for checkout quotes", async () => {
+      const item = { id: "qa-offering", name: "Fixture offering", price: 275, maxQty: 2, inStock: true }
+      const edited = await request(server).put("/api/gosalas/test-gosala-01").set("Authorization", staff()).send({ items: [item] })
+      expect(edited.status).toBe(200)
+      const input = { gosalaId: "test-gosala-01", animal: "test-seva-cow", destinationLat: 17.4, destinationLng: 78.35 }
+      const quote = await request(server).post("/api/pricing/calculate").set("Authorization", customer())
+        .send({ ...input, selectedAddons: [{ id: item.id, qty: 2 }] })
+      expect(quote.status).toBe(200)
+      expect(quote.body.addons).toBe(550)
+      const removed = await request(server).post("/api/pricing/calculate").set("Authorization", customer())
+        .send({ ...input, selectedAddons: [{ id: "item-mala", qty: 1 }] })
+      expect(removed.status).toBe(400)
+    })
+
+    it("enforces the saved service radius on checkout quotes", async () => {
+      const saved = await request(server).put("/api/pricing-config").set("Authorization", superAdmin()).send({ maxRadiusKm: 15 })
+      expect(saved.body.config.maxRadiusKm).toBe(15)
+      const quote = await request(server).post("/api/pricing/calculate").set("Authorization", customer())
+        .send({ gosalaId: "test-gosala-01", animal: "test-seva-cow", destinationLat: 17.4, destinationLng: 78.55 })
+      expect(quote.status).toBe(400)
     })
   })
 })

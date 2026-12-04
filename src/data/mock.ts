@@ -1,4 +1,4 @@
-export type BookingStatus = "Payment Verified" | "Manager Review" | "Manager Confirmed" | "Admin Review" | "Confirmed" | "In Service" | "Completed" | "Rejected" | "Cancelled" | "Driver Assigned" | "En Route" | "At Altar"
+export type BookingStatus = "Payment Verified" | "Manager Review" | "Manager Confirmed" | "Admin Review" | "Confirmed" | "In Service" | "Completed" | "Rejected" | "Cancelled" | "Refunded" | "Driver Assigned" | "En Route" | "At Altar"
 
 export type ApprovalRecord = {
   userId: string
@@ -27,6 +27,7 @@ export type Booking = {
   transport: number
   addons: number
   tax: number
+  taxPct?: number
   discount: number
   total: number
   commissionPct: number
@@ -34,6 +35,7 @@ export type Booking = {
   driver: string | null
   driverStage: number
   paid: boolean
+  paymentProvider?: "WALLET" | "RAZORPAY"
   managerRemark?: string
   adminRemark?: string
   managerApproval?: ApprovalRecord
@@ -173,13 +175,13 @@ export const revenueSeries: Array<{
   { day: "Sun", gross: 0, commission: 0 },
 ]
 
-export const bookingMix: Array<{ name: string value: number color: string }> = [
+export const bookingMix: Array<{ name: string; value: number; color: string }> = [
   { name: "Cow", value: 0, color: "var(--color-saffron)" },
   { name: "Bull", value: 0, color: "var(--color-forest)" },
   { name: "Calf", value: 0, color: "var(--color-info)" },
 ]
 
-export const pipeline: Array<{ stage: string count: number }> = []
+export const pipeline: Array<{ stage: string; count: number }> = []
 
 export const availabilityAnimals: Array<{
   name: string
