@@ -97,7 +97,7 @@ function getInitialManagerView(): MView {
   return "queue"
 }
 
-const titles: Record<MView, { title: string desc: string }> = {
+const titles: Record<MView, { title: string; desc: string }> = {
   queue: {
     title: "Shed Feasibility Queue",
     desc: "4-vector pre-dispatch feasibility check for your assigned Gaushala cows",
@@ -144,7 +144,7 @@ const titles: Record<MView, { title: string desc: string }> = {
 class ManagerErrorBoundary extends Component<{
   children: ReactNode
   onSignOut: () => void
-}, { hasError: boolean errorMsg: string }> {
+}, { hasError: boolean; errorMsg: string }> {
   state = { hasError: false, errorMsg: "" }
 
   static getDerivedStateFromError(error: Error) {

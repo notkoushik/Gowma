@@ -37,7 +37,7 @@ export function PanelHead({
   )
 }
 
-const statusTone: Record<BookingStatus, { fg: string bg: string dot: string }> =
+const statusTone: Record<BookingStatus, { fg: string; bg: string; dot: string }> =
   {
     "Payment Verified": { fg: "text-info", bg: "bg-info-soft", dot: "bg-info" },
     "Manager Review": { fg: "text-warn", bg: "bg-warn-soft", dot: "bg-warn" },
@@ -60,6 +60,7 @@ const statusTone: Record<BookingStatus, { fg: string bg: string dot: string }> =
     },
     Rejected: { fg: "text-danger", bg: "bg-danger-soft", dot: "bg-danger" },
     Cancelled: { fg: "text-danger", bg: "bg-danger-soft", dot: "bg-danger" },
+    Refunded: { fg: "text-ink-soft", bg: "bg-paper-deep", dot: "bg-ink-faint" },
     "Driver Assigned": { fg: "text-info", bg: "bg-info-soft", dot: "bg-info" },
     "En Route": {
       fg: "text-saffron-deep",

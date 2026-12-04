@@ -112,6 +112,7 @@ function ReviewCard({
   onOpenRejectModal: (b: Booking) => void
   onOpenCustomerModal: (b: Booking) => void
   onOpenDriverModal: (b: Booking) => void
+  onOpenInvoiceModal: (b: Booking) => void
   onConfirmBovineHandover?: (b: Booking) => void
   isHighlighted?: boolean
 }) {
@@ -1031,13 +1032,17 @@ export default function Queue({
     setRejectingBooking(null)
   }
 
-  const handleAssignDriverSubmit = (e: React.FormEvent) => {
+  const handleAssignDriverSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!driverAssignBooking) return
 
     if (driverMode === "inhouse") {
-      assignDriver(driverAssignBooking.id, selectedInHouseDriver)
+      if (!await assignDriver(driverAssignBooking.id, selectedInHouseDriver)) return
     } else {
+      if (!import.meta.env.DEV) {
+        notify("Live Porter dispatch is unavailable. Select an in-house driver.", "warn")
+        return
+      }
       // Find selected quote
       const activeQuote =
         porterQuotes.find((q) => q.vehicleId === selectedPorterVehicleId) ||
@@ -1342,7 +1347,7 @@ export default function Queue({
                   onOpenCustomerModal={handleOpenCustomerModal}
                   onOpenInvoiceModal={(bk) => setInvoiceModalBooking(bk)}
                   onOpenDriverModal={(bk) => setDriverAssignBooking(bk)}
-                  onConfirmBovineHandover={confirmBovineHandover}
+                  onConfirmBovineHandover={(booking) => confirmBovineHandover(booking.id)}
                   isHighlighted={b.id === highlightedBookingId}
                 />
               ))
@@ -1388,7 +1393,7 @@ export default function Queue({
                   onOpenCustomerModal={handleOpenCustomerModal}
                   onOpenInvoiceModal={(bk) => setInvoiceModalBooking(bk)}
                   onOpenDriverModal={(bk) => setDriverAssignBooking(bk)}
-                  onConfirmBovineHandover={confirmBovineHandover}
+                  onConfirmBovineHandover={(booking) => confirmBovineHandover(booking.id)}
                   isHighlighted={b.id === highlightedBookingId}
                 />
               ))}
@@ -1420,7 +1425,7 @@ export default function Queue({
                     onOpenCustomerModal={handleOpenCustomerModal}
                   onOpenInvoiceModal={(bk) => setInvoiceModalBooking(bk)}
                     onOpenDriverModal={(bk) => setDriverAssignBooking(bk)}
-                    onConfirmBovineHandover={confirmBovineHandover}
+                    onConfirmBovineHandover={(booking) => confirmBovineHandover(booking.id)}
                     isHighlighted={b.id === highlightedBookingId}
                   />
                 ))}
@@ -1797,7 +1802,7 @@ export default function Queue({
                   <Check size={15} />
                   <span>
                     {driverMode === "porter"
-                      ? `Dispatch via Porter (${inr(
+                      ? !import.meta.env.DEV ? "Porter unavailable" : `Simulate Porter dispatch (${inr(
                           porterQuotes.find((q) => q.vehicleId === selectedPorterVehicleId)
                             ?.totalFare || 420,
                         )})`

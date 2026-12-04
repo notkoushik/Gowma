@@ -234,7 +234,7 @@ export default function GomaaLandingPage({
   onSignIn,
   onStartBooking,
 }: GomaaLandingPageProps) {
-  const { addToast } = useToast()
+  const { notify } = useToast()
 
   // Dynamic backend data
   const [dynamicGosalas, setDynamicGosalas] = useState<GaushalaInfo[]>([])
@@ -365,15 +365,9 @@ export default function GomaaLandingPage({
   }, [dynamicAnimals, selectedCategory, selectedGosalaFilter])
 
   const toggleFavorite = (id: string, name: string) => {
-    setFavorites((prev) => {
-      const next = !prev[id]
-      if (next) {
-        addToast(`❤️ ${name} added to your Sacred Favorites!`, "success")
-      } else {
-        addToast(`Removed ${name} from favorites`, "info")
-      }
-      return { ...prev, [id]: next }
-    })
+    const next = !favorites[id]
+    setFavorites((previous) => ({ ...previous, [id]: next }))
+    notify(next ? `${name} added to favorites` : `Removed ${name} from favorites`, next ? "ok" : "info")
   }
 
   const scrollCarousel = (direction: "left" | "right") => {
@@ -577,8 +571,7 @@ export default function GomaaLandingPage({
 
                 {/* Floating Official GOMAA Verified Platform Seal (Top Left) */}
                 <div
-                  onClick={() => setShowBrandModal(true)}
-                  className="absolute top-4 left-4 z-10 flex items-center gap-2 bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-full shadow-lg border border-white/80 cursor-pointer hover:scale-105 transition-transform"
+                  className="absolute top-4 left-4 z-10 flex items-center gap-2 bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-full shadow-lg border border-white/80"
                 >
                   <div className="h-6 w-6 rounded-full overflow-hidden bg-white border border-[#132a13]/20 flex-shrink-0 p-0.5">
                     <img src={logoMini} alt="Gomaa Emblem" className="h-full w-full object-contain" />

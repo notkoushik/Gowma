@@ -1,3 +1,5 @@
+import { getAuthToken } from "./api"
+
 export type ServerEventType = "SUBSCRIBED" | "UNSUBSCRIBED" | "PONG" | "ERROR" | "ROLE_ALERT" | "BOOKING_UPDATED" | "GPS_TICK" | "STAGE_CHANGED"
 
 export type GpsTickPayload = {
@@ -73,8 +75,10 @@ export class WebSocketClient {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:"
     const wsUrl = customWsUrl || `${protocol}//${window.location.host}/ws`
 
+    const token = getAuthToken()
+    if (!token) return
     try {
-      this.ws = new WebSocket(wsUrl)
+      this.ws = new WebSocket(wsUrl, ["gomaa.v1", token])
     } catch (e) {
       if (
         typeof window !== "undefined" &&
@@ -249,10 +253,14 @@ export class WebSocketClient {
       this.reconnectTimeout = null
     }
     if (this.ws) {
+      this.ws.onopen = this.ws.onmessage = this.ws.onclose = this.ws.onerror = null
       this.ws.close()
       this.ws = null
     }
     this.isConnected = false
+    this.channels.clear()
+    this.reconnectAttempts = 0
+    this.emitInternal("connection_status", { connected: false })
   }
 }
 

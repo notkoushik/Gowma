@@ -38,11 +38,13 @@ export type AnimalCustomDetail = {
 export type AnimalType = "Cow" | "Calf" | "Bull" | "Buffalo" | "Cow & Calf"
 
 export type Animal = {
+  id?: string
   name: string
   tagId?: string // e.g. "IN-MH-12-8491" (Govt INAPH / Pashu Aadhaar)
   type: AnimalType
   breed?: string
   gosala: string
+  gosalaId?: string
   age: string
   ageYears: number
   weight: string
@@ -59,6 +61,7 @@ export type Animal = {
   lactationStatus?: string
   temperament?: string
   sacredMarks?: string
+  ceremonialPurposes?: string[]
   diet: string
   healthNotes?: string
   photo: string

@@ -382,12 +382,16 @@ export default function BookingFlow({
     total: number
     commission: number
     commissionPct: number
+    taxPct: number
+    distanceKm: number
+    pairSurcharge: number
     freeKmSnapshot: number
     perKmSnapshot: number
     extraUnitRateSnapshot: number
     chargeableKm: number
     quoteToken?: string
   } | null>(null)
+  const quotedPairSurcharge = backendPricing?.pairSurcharge ?? pairSurcharge
 
   const [backendSlotChecks, setBackendSlotChecks] = useState<Record<string, {
     available: boolean
@@ -425,7 +429,7 @@ export default function BookingFlow({
       matchedGosala?.items ||
       (matchedGosala as any)?.metadata?.items
 
-    if (Array.isArray(gaushalaItems) && gaushalaItems.length > 0) {
+    if (Array.isArray(gaushalaItems)) {
       return gaushalaItems
         .filter((item: any) => item.inStock !== false)
         .map((item: any) => ({
@@ -515,17 +519,14 @@ export default function BookingFlow({
     setBackendPricing(null)
     api
       .calculatePrice({
-        baseRate: animal.price,
         animal: animal.name,
         durationMin: duration,
-        distanceKm,
-        addonsCost: addonTotal,
-        taxPct: effectiveTaxPct,
-        commissionPct:
-          gosala.customCommissionPct ?? pricingConfig.commissionPct,
-        commissionFlat: gosala.customCommissionFlat,
+        destinationLat: pinRef.current?.lat ?? venueLat,
+        destinationLng: pinRef.current?.lng ?? venueLng,
         gosalaId: gosala.id,
         gosala: gosala.name,
+        selectedAddons: selectedAddonItems.map(({ id, qty }) => ({ id, qty })),
+        pairService: animal.type === "Cow" && includeCalfPair,
       })
       .then((res) => {
         if (active && res) {
@@ -539,16 +540,13 @@ export default function BookingFlow({
       active = false
     }
   }, [
-    animal.price,
     duration,
-    distanceKm,
-    addonTotal,
-    effectiveTaxPct,
+    venueLat,
+    venueLng,
+    selectedAddonItems,
+    includeCalfPair,
     gosala.id,
     gosala.name,
-    gosala.customCommissionPct,
-    gosala.customCommissionFlat,
-    pricingConfig.commissionPct,
   ])
 
   // Real-time backend slot availability check
@@ -564,13 +562,16 @@ export default function BookingFlow({
         standardSlots.map(async (time) => {
           try {
             const res = await api.getAvailability(
-              animal.name,
+              animal.id ?? animal.name,
               selectedDateStr,
               time,
               duration,
+              gosala.name,
             )
             if (res) checks[time] = res
-          } catch {}
+          } catch {
+            checks[time] = { available: false, status: "Blocked", reason: "Availability could not be verified" }
+          }
         }),
       )
       if (active) setBackendSlotChecks(checks)
@@ -579,7 +580,7 @@ export default function BookingFlow({
     return () => {
       active = false
     }
-  }, [animal.name, selectedDateStr, duration])
+  }, [animal.id, animal.name, gosala.name, selectedDateStr, duration])
 
   // Slot availability check combining backend checks with local welfare rules
   const evaluatedSlots = useMemo(() => {
@@ -601,7 +602,9 @@ export default function BookingFlow({
       }
       return {
         time,
-        ...localCheck,
+        available: false,
+        status: "Blocked" as const,
+        reason: "Checking availability",
       }
     })
   }, [
@@ -643,7 +646,7 @@ export default function BookingFlow({
 
     const attempt = () =>
       api.holdSlot({
-        animal: animal.name,
+        animal: animal.id ?? animal.name,
         gosala: gosala.name,
         date: selectedDateStr,
         start: slot,
@@ -868,17 +871,17 @@ export default function BookingFlow({
     end: endTime,
     durationMin: duration,
     address,
-    distanceKm,
+    distanceKm: backendPricing?.distanceKm ?? distanceKm,
     customerLat: effectivePointedLat,
     customerLng: effectivePointedLng,
     selectedAddons: selectedAddonItems,
-    pairSurcharge,
+    pairSurcharge: quotedPairSurcharge,
     base: backendPricing?.base ?? animal.price,
     extraTime: backendPricing?.extraTime ?? extraTime,
     transport: backendPricing?.transport ?? transport,
     addons: backendPricing?.addons ?? addonTotal,
     tax: backendPricing?.tax ?? tax,
-    taxPct: effectiveTaxPct,
+    taxPct: backendPricing?.taxPct ?? effectiveTaxPct,
     total: backendPricing?.total ?? total,
     holdId: holdId || undefined,
     freeKmSnapshot: backendPricing?.freeKmSnapshot ?? pricingConfig.freeKm,
@@ -1005,7 +1008,7 @@ export default function BookingFlow({
             <Check size={28} className="text-emerald-700" />
           </div>
           <h2 className="font-serif text-[22px] font-semibold text-ink mt-3.5">
-            Payment Verified &amp; Confirmed
+            Payment verified
           </h2>
           <p className="text-[12.5px] text-ink-soft mt-1 leading-relaxed">
             Your seva contribution has been safely secured in escrow. Your booking dossier is now with the Gaushala Manager for pre-dispatch review.
@@ -1064,10 +1067,10 @@ export default function BookingFlow({
                 <span>Base Booking Fare (60 min)</span>
                 <span className="font-mono tabular">{inr(backendPricing?.base ?? animal.price)}</span>
               </div>
-              {pairSurcharge > 0 && (
+              {quotedPairSurcharge > 0 && (
                 <div className="flex justify-between text-amber-900 font-medium text-[12px]">
                   <span>Accompanying Baby Calf Seva (Gau-Vatsa Jodi)</span>
-                  <span className="font-mono tabular">+{inr(pairSurcharge)}</span>
+                  <span className="font-mono tabular">+{inr(quotedPairSurcharge)}</span>
                 </div>
               )}
               {extraTime > 0 && (
@@ -1993,11 +1996,11 @@ export default function BookingFlow({
                     l="Base booking (60 min)"
                     v={backendPricing?.base ?? animal.price}
                   />
-                  {pairSurcharge > 0 && (
+                  {quotedPairSurcharge > 0 && (
                     <div className="flex justify-between text-amber-900 font-medium text-[12.5px]">
                       <span>Accompanying Baby Calf Seva (Gau-Vatsa Jodi)</span>
                       <span className="font-mono tabular">
-                        +{inr(pairSurcharge)}
+                        +{inr(quotedPairSurcharge)}
                       </span>
                     </div>
                   )}
@@ -2172,7 +2175,7 @@ export default function BookingFlow({
   )
 }
 
-function Line({ l, v }: { l: string v: number }) {
+function Line({ l, v }: { l: string; v: number }) {
   return (
     <div className="flex justify-between">
       <span className="text-ink-soft">{l}</span>

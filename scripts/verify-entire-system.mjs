@@ -54,19 +54,8 @@ async function run() {
 
     const superAdminHeaders = saSession.headers
 
-    // Setup dynamic active animal and Gaushala
-    let testAnimal = await harness.getAnyAvailableAnimal()
-    let testGosala = testAnimal?.gosala || (await harness.getAnyActiveGaushala())
-
-    if (!testGosala) {
-      testGosala = await harness.createDynamicGaushala(saUser, { name: `Sanctuary ${harness.testRunId}` })
-    }
-    if (!testAnimal) {
-      testAnimal = await harness.createDynamicAnimal(testGosala.id, { name: `Surabhi ${harness.testRunId}` })
-    }
-
-    console.log(`  • Using Dynamic Animal:   ${testAnimal.name} (ID: ${testAnimal.id})`)
-    console.log(`  • Using Dynamic Gaushala:  ${testGosala.name} (ID: ${testGosala.id})`)
+    const service = await harness.createBookableService()
+    const testAnimal = service.animal
 
     // 3. Private-by-Default Gateway
     console.log("\n[3/8] Verifying Private-by-Default Gateway Controls...")
@@ -108,29 +97,29 @@ async function run() {
     const saAccessUsers = await handleApiRequest("GET", "/api/users", "", superAdminHeaders)
     harness.assert(saAccessUsers?.status === 200 && Array.isArray(saAccessUsers?.body?.users), "Super Admin can access GET /api/users (200 OK)")
 
+    const priorNodeEnv = process.env.NODE_ENV
+    try {
+      process.env.NODE_ENV = "production"
+      const testCredit = await handleApiRequest("POST", "/api/wallet/credit", JSON.stringify({
+        userId: custUser.id, amountRupees: 100,
+      }), superAdminHeaders)
+      harness.assert(testCredit.status === 410, "Deployed environments reject legacy test wallet credits")
+    } finally {
+      if (priorNodeEnv === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = priorNodeEnv
+    }
+
     // 5. Pricing & Cryptographic Quotes
     console.log("\n[5/8] Verifying Pricing Calculation & Cryptographic Quotes...")
-    const calcRes = await handleApiRequest("POST", "/api/pricing/calculate", JSON.stringify({
-      baseRate: testAnimal.price || 3500,
-      durationMin: 60,
-      distanceKm: 0,
-      addonsCost: 0,
-      animal: testAnimal.name,
-      gosala: testGosala.name,
-    }), customerHeaders)
+    const { quote: calcRes, booking } = await harness.getBookingQuote(service, customerHeaders, custUser.name)
     harness.assert(calcRes?.status === 200, "Pricing engine returns 200 OK")
     harness.assert(typeof calcRes?.body?.quoteToken === "string", "Pricing engine returns cryptographic quoteToken")
     harness.assert(calcRes?.body?.total >= (testAnimal.price || 3500), `Calculated total matches formula: ₹${calcRes?.body?.total}`)
 
     // 6. Anti-Collision Slot Hold Mutex
     console.log("\n[6/8] Verifying Slot Hold Mutex & Ownership...")
-    const holdDate = "2026-12-15"
+    const holdDate = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
     const holdStart = "11:00"
-
-    // Cleanup any old test hold for deterministic run
-    await prisma.temporarySlotHold.deleteMany({
-      where: { animalId: testAnimal.id, date: holdDate },
-    })
 
     const holdRes1 = await handleApiRequest("POST", "/api/hold", JSON.stringify({
       animal: testAnimal.name,
@@ -144,52 +133,20 @@ async function run() {
     const holdId = holdRes1?.body?.hold?.id
 
     // Attempt overlapping hold on same slot by another devotee
-    const cust2Token = (await import("../server/auth/jwt.ts")).signJwt({
-      userId: `cust-other-${harness.testRunId}`,
-      email: `devotee2.${harness.testRunId}@gomaa.test`,
-      name: "Second Devotee",
-      role: "customer",
-      dbRole: "CUSTOMER",
-      gosalaIds: [],
-      gosalaNames: [],
-    })
-    const cust2Headers = {
-      Authorization: `Bearer ${cust2Token}`,
-      "Content-Type": "application/json",
-    }
+    const cust2 = await harness.provisionEphemeralUser("customer")
+    const { headers: cust2Headers } = harness.issueTokenForUser(cust2)
     const holdRes2 = await handleApiRequest("POST", "/api/hold", JSON.stringify({
       animal: testAnimal.name,
       date: holdDate,
       start: holdStart,
       durationMin: 60,
-      customerName: "Second Devotee",
+      customerName: cust2.name,
     }), cust2Headers)
     harness.assert(holdRes2?.status === 409, "Overlapping slot hold is rejected with 409 Conflict")
 
     // 7. Atomic Booking Transaction & Payment Requirement
     console.log("\n[7/8] Verifying Atomic Booking Transaction & Payment Proof...")
-    const mockBooking = {
-      id: `BK-TEST-${harness.testRunId}-${Date.now()}`,
-      animal: testAnimal.name,
-      gosala: testGosala.name,
-      customer: custUser.name,
-      date: holdDate,
-      start: holdStart,
-      end: "12:00",
-      durationMin: 60,
-      total: calcRes?.body?.total,
-      base: calcRes?.body?.base,
-      extraTime: calcRes?.body?.extraTime,
-      transport: calcRes?.body?.transport,
-      addons: calcRes?.body?.addons,
-      tax: calcRes?.body?.tax,
-      distanceKm: 0,
-      commissionPct: calcRes?.body?.commissionPct,
-      commissionSnapshot: calcRes?.body?.commission,
-      freeKmSnapshot: calcRes?.body?.freeKmSnapshot,
-      perKmSnapshot: calcRes?.body?.perKmSnapshot,
-      extraUnitRateSnapshot: calcRes?.body?.extraUnitRateSnapshot,
-    }
+    const mockBooking = { ...booking, date: holdDate, start: holdStart, end: "12:00" }
 
     // Without payment
     const noPayRes = await handleApiRequest("POST", "/api/bookings", JSON.stringify({
@@ -209,7 +166,7 @@ async function run() {
         paymentId: "pay_fake_123",
         orderId: "order_fake_123",
         signature: "00".repeat(32),
-        amountPaise: calcRes?.body?.total * 100,
+        amountPaise: Math.round(calcRes.body.total * 100),
       },
     }), customerHeaders)
     harness.assert(fakePayRes?.status === 402, "Booking with invalid payment signature is rejected with 402", `status=${fakePayRes?.status}`)

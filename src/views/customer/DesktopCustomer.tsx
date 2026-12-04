@@ -85,7 +85,7 @@ export default function DesktopCustomer({
   const [routeModalMode, setRouteModalMode] = useState<"route" | "pinpoint">(
     "route",
   )
-  const [flow, setFlow] = useState<{ animal: Animal gosala: Gosala } | null>(
+  const [flow, setFlow] = useState<{ animal: Animal; gosala: Gosala } | null>(
     null,
   )
   const [q, setQ] = useState("")
@@ -222,25 +222,9 @@ export default function DesktopCustomer({
         b.status !== "Cancelled" &&
         b.status !== "Refunded",
     ) ||
-    myBookings.find(
-      (b) =>
-        b.status === "Confirmed" &&
-        b.driver &&
-        b.status !== "Rejected" &&
-        b.status !== "Cancelled",
-    ) ||
-    myBookings.find(
-      (b) =>
-        b.status === "Confirmed" &&
-        b.status !== "Rejected" &&
-        b.status !== "Cancelled",
-    ) ||
-    myBookings.find(
-      (b) =>
-        b.status === "Under Review" &&
-        b.status !== "Rejected" &&
-        b.status !== "Cancelled",
-    ) ||
+    myBookings.find((b) => b.status === "Confirmed" && b.driver) ||
+    myBookings.find((b) => b.status === "Confirmed") ||
+    myBookings.find((b) => b.status === "Under Review") ||
     myBookings.find(
       (b) =>
         b.status !== "Rejected" &&
@@ -285,7 +269,7 @@ export default function DesktopCustomer({
   )
   useEffect(() => setAnimalPage(1), [q, typeFilter])
 
-  const nav: { id: Tab label: string }[] = [
+  const nav: { id: Tab; label: string }[] = [
     { id: "discover", label: "Discover" },
     { id: "bookings", label: "My bookings" },
     { id: "track", label: "Track" },

@@ -2,6 +2,10 @@
 
 React + Vite + Tailwind CSS project running inside Figma Make.
 
+## Bug history
+
+When investigating a failure, changing code with a known regression, or handing off an important bug, follow [.agents/skills/bug-memory/SKILL.md](.agents/skills/bug-memory/SKILL.md). Search the records for the affected behavior and save or update significant findings before handoff.
+
 ## Development Server
 
 A Vite development server is **already running** on `$PORT` (default 8443). You don't need to start it manually.

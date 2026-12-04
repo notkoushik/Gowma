@@ -113,7 +113,7 @@ export type MyBooking = {
   date: string
   time: string
   total: number
-  status: "Under Review" | "Confirmed" | "In Service" | "Completed" | "Rejected"
+  status: "Under Review" | "Confirmed" | "In Service" | "Completed" | "Rejected" | "Cancelled" | "Refunded"
   driverStage?: number
   address?: string
   distanceKm?: number
@@ -199,7 +199,6 @@ export function makeBooking(
     driver: null,
     driverStage: 0,
     paid: true,
-    handoverOtp: String(Math.floor(1000 + Math.random() * 9000)),
     handoverOtpVerified: false,
     handoverOtpVerifiedAt: null,
     freeKmSnapshot: s.freeKmSnapshot ?? 5,
@@ -222,10 +221,10 @@ export function makeBooking(
 
 export function toMyBooking(b: Booking): MyBooking {
   const status: MyBooking["status"] =
-    b.status === "Rejected"
-      ? "Rejected"
-      : b.status === "Completed"
-        ? "Completed"
+    b.status === "Rejected" || b.status === "Cancelled" || b.status === "Refunded" || b.status === "Completed"
+      ? b.status
+      : b.status === "En Route" || b.status === "At Altar"
+        ? "In Service"
         : b.status === "In Service" ||
             (typeof b.driverStage === "number" && b.driverStage > 0)
           ? "In Service"
@@ -293,6 +292,8 @@ export function statusTone(s: MyBooking["status"]) {
     "In Service": "bg-info-soft text-info",
     Completed: "bg-paper-deep text-ink-soft",
     Rejected: "bg-danger-soft text-danger",
+    Cancelled: "bg-danger-soft text-danger",
+    Refunded: "bg-paper-deep text-ink-soft",
   }[s]
 }
 
@@ -1301,7 +1302,7 @@ function MobileCustomer({
   const [gosalaProfileId, setGosalaProfileId] = useState<string | null>(null)
   const [gosalaProfileDist, setGosalaProfileDist] =
     useState<number | undefined>(undefined)
-  const [flow, setFlow] = useState<{ animal: Animal gosala: Gosala } | null>(
+  const [flow, setFlow] = useState<{ animal: Animal; gosala: Gosala } | null>(
     null,
   )
   const [editProfileOpen, setEditProfileOpen] = useState(false)
@@ -1329,25 +1330,9 @@ function MobileCustomer({
         b.status !== "Cancelled" &&
         b.status !== "Refunded",
     ) ||
-    myBookings.find(
-      (b) =>
-        b.status === "Confirmed" &&
-        b.driver &&
-        b.status !== "Rejected" &&
-        b.status !== "Cancelled",
-    ) ||
-    myBookings.find(
-      (b) =>
-        b.status === "Confirmed" &&
-        b.status !== "Rejected" &&
-        b.status !== "Cancelled",
-    ) ||
-    myBookings.find(
-      (b) =>
-        b.status === "Under Review" &&
-        b.status !== "Rejected" &&
-        b.status !== "Cancelled",
-    ) ||
+    myBookings.find((b) => b.status === "Confirmed" && b.driver) ||
+    myBookings.find((b) => b.status === "Confirmed") ||
+    myBookings.find((b) => b.status === "Under Review") ||
     myBookings.find(
       (b) =>
         b.status !== "Rejected" &&
@@ -1366,7 +1351,7 @@ function MobileCustomer({
       !(activeTrip.managerApproval && activeTrip.managerApproval.confirmed === false),
   )
 
-  const tabs: { id: Tab label: string icon: typeof Home }[] = [
+  const tabs: { id: Tab; label: string; icon: typeof Home }[] = [
     { id: "discover", label: "Discover", icon: Compass },
     { id: "bookings", label: "Bookings", icon: Ticket },
     { id: "track", label: "Track", icon: Truck },

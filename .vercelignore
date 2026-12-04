@@ -2,6 +2,14 @@ node_modules
 .git
 .github
 Testing
+tests/
+vitest.config.ts
+test_e2e_realtime.mjs
+scripts/test-*
+scripts/test_*
+scripts/e2e-*-test.mjs
+scripts/send-test-notification.mjs
+scripts/verify*
 docs
 scripts/*.png
 scripts/*.jpg

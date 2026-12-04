@@ -26,6 +26,7 @@ export interface GosalaRichMeta {
   governingAdminName?: string
   governingAdminEmail?: string
   isActingManager?: boolean
+  actAsManagerMyself?: boolean
   managerId?: string
   managerName?: string
 }
@@ -33,6 +34,12 @@ export interface GosalaRichMeta {
 // In-memory cache backed by PostgreSQL `gosalas.metadata`
 let metaStore: Record<string, GosalaRichMeta> = {}
 let isInitialized = false
+
+export function sanitizeGosalaMeta(value: unknown): GosalaRichMeta {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {}
+  const { newManager, password, metadata, ...details } = value as Record<string, unknown>
+  return details
+}
 
 async function initMetaStore() {
   if (isInitialized) return
@@ -42,8 +49,9 @@ async function initMetaStore() {
     })
     for (const g of gosalas) {
       if (g.metadata && typeof g.metadata === "object") {
-        if (g.id) metaStore[g.id] = g.metadata as GosalaRichMeta
-        if (g.name) metaStore[g.name.trim().toLowerCase()] = g.metadata as GosalaRichMeta
+        const details = sanitizeGosalaMeta(g.metadata)
+        if (g.id) metaStore[g.id] = details
+        if (g.name) metaStore[g.name.trim().toLowerCase()] = details
       }
     }
     isInitialized = true
@@ -75,7 +83,7 @@ export async function saveGosalaMetaAsync(
   const existing = { ...(metaStore[id] || (name ? metaStore[name.trim().toLowerCase()] : {}) || {}) }
   const updated: GosalaRichMeta = {
     ...existing,
-    ...meta,
+    ...sanitizeGosalaMeta(meta),
   }
 
   // Filter out undefined values

@@ -61,11 +61,12 @@ export type CredentialShareInfo = {
 
 function generateRandomPassword(prefix = "Gomaa") {
   const chars = "abcdefghjkmnpqrstuvwxyz23456789"
+  const random = crypto.getRandomValues(new Uint8Array(6))
   let randomStr = ""
-  for (let i = 0; i < 4; i++) {
-    randomStr += chars.charAt(Math.floor(Math.random() * chars.length))
+  for (const value of random) {
+    randomStr += chars[value % chars.length]
   }
-  return `${prefix}@${randomStr}${Math.floor(10 + Math.random() * 90)}!`
+  return `${prefix}@${randomStr}!`
 }
 
 export default function GosalaManagers() {
@@ -118,7 +119,7 @@ export default function GosalaManagers() {
   const [newUserName, setNewUserName] = useState("")
   const [newUserEmail, setNewUserEmail] = useState("")
   const [newUserPhone, setNewUserPhone] = useState("+91 ")
-  const [newUserPassword, setNewUserPassword] = useState("User@Gomaa2026!")
+  const [newUserPassword, setNewUserPassword] = useState("")
   const [showNewUserPassword, setShowNewUserPassword] = useState(false)
   const [newUserRole, setNewUserRole] =
     useState<"customer" | "driver" | "manager" | "admin">("customer")
@@ -271,7 +272,7 @@ export default function GosalaManagers() {
   const [formName, setFormName] = useState("")
   const [formEmail, setFormEmail] = useState("")
   const [formPhone, setFormPhone] = useState("")
-  const [formPassword, setFormPassword] = useState("Mgr@Gomaa2026!")
+  const [formPassword, setFormPassword] = useState("")
   const [showFormPassword, setShowFormPassword] = useState(false)
   const [formSelectedGosalas, setFormSelectedGosalas] = useState<string[]>([])
   const [formRegion, setFormRegion] = useState("Cyberabad / Gachibowli Zone")
@@ -448,7 +449,7 @@ export default function GosalaManagers() {
     setShowAddModal(true)
   }
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!formName.trim() || !formEmail.trim() || !formPhone.trim()) {
       notify("Please fill all required manager fields", "danger")
@@ -463,19 +464,21 @@ export default function GosalaManagers() {
 
     const primaryGosala =
       formSelectedGosalas.length > 0 ? formSelectedGosalas[0] : "Unassigned"
-    const passwordToSave = formPassword.trim() || generateRandomPassword("Mgr")
+    const passwordToSave = formPassword.trim()
 
     if (editingManager) {
-      updateManager(editingManager.id, {
+      const saved = await updateManager(editingManager.id, {
         name: formName.trim(),
         email: formEmail.trim(),
         phone: formPhone.trim(),
-        password: passwordToSave,
+        ...(passwordToSave ? { password: passwordToSave } : {}),
         gosala: primaryGosala,
         gosalas: formSelectedGosalas,
         region: formRegion,
         animalsCount: totalCows,
       })
+
+      if (!saved) return
 
       // Relieve Gaushalas that were previously in this manager's portfolio but now deselected
       const previousAssigned = getManagerAssignedGosalas(editingManager)
@@ -542,11 +545,12 @@ export default function GosalaManagers() {
         "ok",
       )
     } else {
-      addManager({
+      const initialPassword = passwordToSave || generateRandomPassword("Mgr")
+      const saved = await addManager({
         name: formName.trim(),
         email: formEmail.trim(),
         phone: formPhone.trim(),
-        password: passwordToSave,
+        password: initialPassword,
         gosala: primaryGosala,
         gosalas: formSelectedGosalas,
         region: formRegion,
@@ -554,6 +558,7 @@ export default function GosalaManagers() {
         animalsCount: totalCows,
       })
 
+      if (!saved) return
       setShowAddModal(false)
       notify(
         `Added new Gaushala manager ${formName.trim()} (${formSelectedGosalas.length} assigned)`,
@@ -567,7 +572,7 @@ export default function GosalaManagers() {
         roleLabel: "Gaushala Manager",
         email: formEmail.trim(),
         phone: formPhone.trim(),
-        password: passwordToSave,
+        password: initialPassword,
         assignedScope:
           formSelectedGosalas.length > 0
             ? formSelectedGosalas.join(", ")
@@ -578,10 +583,10 @@ export default function GosalaManagers() {
   }
 
   // Handle Confirmed Deactivation / Activation
-  const handleConfirmToggleStatus = () => {
+  const handleConfirmToggleStatus = async () => {
     if (!deactivatingManager) return
     const isActivating = deactivatingManager.status !== "Active"
-    toggleManagerStatus(deactivatingManager.id)
+    if (!await toggleManagerStatus(deactivatingManager.id)) return
     notify(
       isActivating
         ? `Manager ${deactivatingManager.name} has been reactivated.`
@@ -592,12 +597,12 @@ export default function GosalaManagers() {
   }
 
   // Handle Confirmed Deletion
-  const handleConfirmDelete = () => {
+  const handleConfirmDelete = async () => {
     if (!deletingManager) return
     const deletedName = deletingManager.name
-    deleteManager(deletingManager.id)
+    if (!await deleteManager(deletingManager.id)) return
     notify(
-      `Manager ${deletedName} was permanently removed. Assigned Gaushalas reverted to Admin Custody.`,
+      `Manager ${deletedName} archived`,
       "ok",
     )
     setDeletingManager(null)
@@ -973,7 +978,7 @@ export default function GosalaManagers() {
     setShowAddGosalaModal(true)
   }
 
-  const handleRegisterGosala = (e: React.FormEvent) => {
+  const handleRegisterGosala = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!gFormName.trim() || !gFormAddress.trim()) {
       notify("Please provide Gaushala name and physical address", "danger")
@@ -1012,7 +1017,7 @@ export default function GosalaManagers() {
       }
     }
 
-    const newG = addGosala({
+    const newG = await addGosala({
       name: gFormName.trim(),
       region: gFormRegion,
       address: gFormAddress.trim(),
@@ -1048,13 +1053,7 @@ export default function GosalaManagers() {
       governingAdminEmail,
     } as any)
 
-    if (chosenMgr && !isActing) {
-      const existing = chosenMgr.gosalas || []
-      updateManager(chosenMgr.id, {
-        gosalas: Array.from(new Set([...existing, newG.name])),
-        gosala: existing[0] || newG.name,
-      })
-    }
+    if (!newG) return
     setShowAddGosalaModal(false)
     setGFormName("")
     setGFormAddress("")
@@ -1835,18 +1834,7 @@ export default function GosalaManagers() {
                     <div className="grid grid-cols-4 gap-1.5 pt-1">
                       <button
                         type="button"
-                        onClick={() => {
-                          setShareCredentials({
-                            name: m.name,
-                            role: "manager",
-                            roleLabel: "Gaushala Manager",
-                            email: m.email,
-                            phone: m.phone,
-                            password: m.password || "Mgr@Gomaa2026!",
-                            assignedScope: m.gosalas?.join(", ") || m.gosala,
-                            region: m.region,
-                          })
-                        }}
+                        onClick={() => notify("Existing passwords are not stored. Ask the manager to use password reset.", "info")}
                         className="inline-flex items-center justify-center gap-1 py-1.5 px-1.5 bg-paper border border-line rounded text-[11px] font-medium text-forest hover:bg-paper-deep transition shadow-2xs"
                         title="View credentials"
                       >
@@ -2021,19 +2009,7 @@ export default function GosalaManagers() {
                         <td className="px-4 py-3.5">
                           <div className="flex items-center gap-2">
                             <button
-                              onClick={() => {
-                                setShareCredentials({
-                                  name: m.name,
-                                  role: "manager",
-                                  roleLabel: "Gaushala Manager",
-                                  email: m.email,
-                                  phone: m.phone,
-                                  password: m.password || "Mgr@Gomaa2026!",
-                                  assignedScope:
-                                    m.gosalas?.join(", ") || m.gosala,
-                                  region: m.region,
-                                })
-                              }}
+                              onClick={() => notify("Existing passwords are not stored. Ask the manager to use password reset.", "info")}
                               className="text-[12px] font-medium text-forest hover:underline flex items-center gap-1 cursor-pointer"
                               title="View & share sign-in credentials"
                             >
@@ -2253,27 +2229,7 @@ export default function GosalaManagers() {
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => {
-                              const roleLabelMap: Record<string, string> = {
-                                customer: "Devotee (Customer)",
-                                driver: "Transit Pilot (Driver)",
-                                manager: "Gaushala Manager",
-                                admin: "Operations Admin",
-                                super_admin: "Super Admin",
-                              }
-                              setShareCredentials({
-                                name: u.name,
-                                role: u.role,
-                                roleLabel: roleLabelMap[u.role] || u.role,
-                                email: u.email,
-                                phone: u.phone,
-                                password:
-                                  (u as any).password ||
-                                  "[Confidential / Set at Registration]",
-                                assignedScope:
-                                  (u as any).assignedGosalaNames?.join(", "),
-                              })
-                            }}
+                            onClick={() => notify("Existing passwords are not stored. Ask the user to use password reset.", "info")}
                             className="inline-flex items-center gap-1 py-1 px-2.5 bg-paper border border-line rounded text-[11.5px] font-medium text-forest hover:bg-paper-deep transition shadow-2xs"
                           >
                             <Key size={11} />
@@ -2447,29 +2403,7 @@ export default function GosalaManagers() {
                           <td className="px-4 py-3.5">
                             <div className="flex items-center gap-2 text-[12px]">
                               <button
-                                onClick={() => {
-                                  const roleLabelMap: Record<string, string> = {
-                                    customer: "Devotee (Customer)",
-                                    driver: "Transit Pilot (Driver)",
-                                    manager: "Gaushala Manager",
-                                    admin: "Operations Admin",
-                                    super_admin: "Super Admin",
-                                  }
-                                  setShareCredentials({
-                                    name: u.name,
-                                    role: u.role,
-                                    roleLabel: roleLabelMap[u.role] || u.role,
-                                    email: u.email,
-                                    phone: u.phone,
-                                    password:
-                                      (u as any).password ||
-                                      "[Confidential / Set at Registration]",
-                                    assignedScope:
-                                      (u as any).assignedGosalaNames?.join(
-                                        ", ",
-                                      ),
-                                  })
-                                }}
+                                onClick={() => notify("Existing passwords are not stored. Ask the user to use password reset.", "info")}
                                 className="text-forest hover:underline flex items-center gap-1 cursor-pointer font-medium"
                                 title="View & share sign-in credentials"
                               >
@@ -2809,10 +2743,10 @@ export default function GosalaManagers() {
                 <div className="relative">
                   <input
                     type={showFormPassword ? "text" : "password"}
-                    required
+                    required={!editingManager}
                     value={formPassword}
                     onChange={(e) => setFormPassword(e.target.value)}
-                    placeholder="e.g. Mgr@Gomaa2026!"
+                    placeholder={editingManager ? "Leave blank to keep the current password" : "Set an initial password"}
                     className="w-full bg-card border border-line rounded-md pl-3.5 pr-10 py-2 text-[13px] font-mono text-ink outline-none focus:border-saffron focus:ring-2 focus:ring-saffron/20 transition"
                   />
                   <button
@@ -2829,9 +2763,9 @@ export default function GosalaManagers() {
                   </button>
                 </div>
                 <p className="text-[11px] text-ink-faint leading-relaxed">
-                  Set this manager's sign-in password. Upon saving, you will get
-                  a ready-to-share card with 1-click WhatsApp and clipboard
-                  copy.
+                  {editingManager
+                    ? "Passwords cannot be retrieved. Enter a new password only if you want to reset it."
+                    : "Set an initial password. It will be shown once after creation so you can share it securely."}
                 </p>
               </div>
 
@@ -3195,11 +3129,10 @@ export default function GosalaManagers() {
               </div>
               <div className="flex-1">
                 <h3 className="font-serif text-[18px] font-bold text-ink leading-snug">
-                  Confirm Permanent Deletion
+                  Archive manager account
                 </h3>
                 <p className="text-[12px] text-red-600 font-medium mt-0.5">
-                  ⚠️ Irreversible Action: This manager profile will be
-                  permanently deleted.
+                  Archiving disables sign-in and keeps booking and wallet history.
                 </p>
               </div>
               <button

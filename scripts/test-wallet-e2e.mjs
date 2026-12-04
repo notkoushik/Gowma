@@ -28,6 +28,19 @@ process.env.RAZORPAY_KEY_SECRET = "gomaa_test_secret_2026"
 process.env.GOMAA_PAYOUT_PROVIDER_ENABLED = "false"
 process.env.GOMAA_PAYOUT_MODE = "sandbox"
 
+const originalFetch = globalThis.fetch
+globalThis.fetch = async (input) => {
+  const { hostname } = new URL(String(input))
+  if (hostname === "router.project-osrm.org") {
+    return Response.json({
+      code: "Ok",
+      routes: [{ distance: 5000, duration: 600, geometry: { coordinates: [[78.3, 17.4], [78.35, 17.4]] } }],
+    })
+  }
+  if (hostname === "api.razorpay.com") return new Response(null, { status: 503 })
+  throw new Error(`Unexpected external request to ${hostname}`)
+}
+
 const { prisma } = await import("../server/prisma.ts")
 const { handleApiRequest } = await import("../server/router.ts")
 const { hashPassword } = await import("../server/auth/password.ts")
@@ -85,9 +98,10 @@ const sa = await mk("SUPER_ADMIN", "sa")
 const admin = await mk("OPERATIONS_ADMIN", "admin")
 const mgr = await mk("GOSALA_MANAGER", "mgr")
 const cust = await mk("CUSTOMER", "cust")
+const driver = await mk("DRIVER", "driver")
 const GOSALA = `E2E Gaushala ${tag}`
 const ANIMAL = `E2E Cow ${tag}`
-const gosala = await prisma.gosala.create({ data: { name: GOSALA, region: "Test", address: "x", contactPhone: "1", contactEmail: "t@example.invalid", adminId: admin.id } })
+const gosala = await prisma.gosala.create({ data: { name: GOSALA, region: "Test", address: "x", contactPhone: "1", contactEmail: "t@example.invalid", adminId: admin.id, latitude: 17.4, longitude: 78.3 } })
 await prisma.gosalaManagerAssignment.create({ data: { userId: mgr.id, gosalaId: gosala.id, region: "Test" } })
 await prisma.animal.create({ data: { gosalaId: gosala.id, name: ANIMAL, type: "COW" } })
 
@@ -98,12 +112,13 @@ const login = async (path, email, extra = {}) => {
 }
 
 console.log("\nLogin")
-let tSA, tAdmin, tMgr, tCust
-await step("all four roles can log in", async () => {
+let tSA, tAdmin, tMgr, tCust, tDriver
+await step("all five roles can log in", async () => {
   tSA = await login("/api/auth/admin-login", sa.email)
   tAdmin = await login("/api/auth/admin-login", admin.email)
   tMgr = await login("/api/auth/login", mgr.email, { roleHint: "manager" })
   tCust = await login("/api/auth/login", cust.email, { roleHint: "customer" })
+  tDriver = await login("/api/auth/login", driver.email, { roleHint: "driver" })
 })
 
 console.log("\nWho can see what")
@@ -118,26 +133,32 @@ await step("customer cannot open the treasury, admin cannot approve, manager has
 console.log("\nCustomer pays ₹ by wallet and by Razorpay (test payment)")
 const secret = process.env.RAZORPAY_KEY_SECRET || "gomaa_test_secret_2026"
 let walletBooking, rzpBooking
-async function book(provider, day) {
-  const quote = await api("POST", "/api/pricing/calculate", { baseRate: 3500, durationMin: 60, distanceKm: 5, addonsCost: 0, animal: ANIMAL, gosala: GOSALA }, tCust)
+async function prepareBooking(day) {
+  const quote = await api("POST", "/api/pricing/calculate", { durationMin: 60, destinationLat: 17.4, destinationLng: 78.35, animal: ANIMAL, gosala: GOSALA }, tCust)
   assert.equal(quote.status, 200, "quote " + JSON.stringify(quote.body).slice(0, 150))
   const date = `${day} Dec 2031`
   const hold = await api("POST", "/api/hold", { animal: ANIMAL, date, start: "10:00", durationMin: 60, customerName: cust.name }, tCust)
   assert.equal(hold.status, 200, "hold " + JSON.stringify(hold.body).slice(0, 150))
   const q = quote.body
   const id = `GMA-E${tag.slice(-5)}${day}`.toUpperCase()
-  const booking = { id, customer: cust.name, date, start: "10:00", end: "11:00", durationMin: 60, distanceKm: 5, total: q.total, base: q.base, tax: q.tax, transport: q.transport, extraTime: q.extraTime, addons: q.addons, discount: 0, commissionPct: q.commissionPct, commissionSnapshot: q.commission, freeKmSnapshot: q.freeKmSnapshot, perKmSnapshot: q.perKmSnapshot, extraUnitRateSnapshot: q.extraUnitRateSnapshot, animal: ANIMAL, gosala: GOSALA }
-  let payload = { quoteToken: q.quoteToken, holdId: hold.body.hold.id, booking }
+  const booking = { id, customer: cust.name, date, start: "10:00", end: "11:00", durationMin: 60, distanceKm: q.distanceKm, total: q.total, base: q.base, tax: q.tax, taxPct: q.taxPct, transport: q.transport, extraTime: q.extraTime, addons: q.addons, discount: 0, commissionPct: q.commissionPct, commissionSnapshot: q.commission, freeKmSnapshot: q.freeKmSnapshot, perKmSnapshot: q.perKmSnapshot, extraUnitRateSnapshot: q.extraUnitRateSnapshot, animal: ANIMAL, gosala: GOSALA }
+  return { quote: q, payload: { quoteToken: q.quoteToken, holdId: hold.body.hold.id, booking } }
+}
+
+async function book(provider, day) {
+  const { quote: q, payload } = await prepareBooking(day)
   if (provider === "WALLET") {
     payload.paymentProvider = "WALLET"
   } else {
-    const orderId = `order_test_${tag}${day}`
+    const order = await api("POST", "/api/payments/razorpay/order", { quoteToken: payload.quoteToken, holdId: payload.holdId }, tCust)
+    assert.equal(order.status, 201, JSON.stringify(order.body))
+    const { orderId } = order.body
     const paymentId = `pay_test_${tag}${day}`
     payload.payment = { paymentId, orderId, signature: crypto.createHmac("sha256", secret).update(`${orderId}|${paymentId}`).digest("hex"), amountPaise: Math.round(Number(q.total) * 100) }
   }
   const res = await api("POST", "/api/bookings", payload, tCust)
   assert.equal(res.status, 201, "booking " + JSON.stringify(res.body).slice(0, 200))
-  return { id, total: Number(q.total), tax: Number(q.tax) }
+  return { id: payload.booking.id, total: Number(q.total), tax: Number(q.tax) }
 }
 
 let t0
@@ -155,6 +176,72 @@ await step("customer tops up ₹10,000 (test payment) and pays a booking from th
 })
 await step("customer pays a second booking through the Razorpay test path", async () => {
   rzpBooking = await book("RAZORPAY", "12")
+})
+await step("expired wallet checkout leaves balance and escrow unchanged", async () => {
+  const { payload } = await prepareBooking("13")
+  const before = await api("GET", "/api/wallet/balance", null, tCust)
+  const treasuryBefore = await api("GET", "/api/superadmin/wallet", null, tSA)
+  await prisma.temporarySlotHold.update({ where: { id: payload.holdId }, data: { expiresAt: new Date(0) } })
+  const rejected = await api("POST", "/api/bookings", { ...payload, paymentProvider: "WALLET" }, tCust)
+  assert.equal(rejected.status, 409)
+  assert.equal(await prisma.booking.count({ where: { id: payload.booking.id } }), 0)
+  assert.equal(await prisma.bookingSettlement.count({ where: { bookingId: payload.booking.id } }), 0)
+  assert.equal((await api("GET", "/api/wallet/balance", null, tCust)).body.balancePaise, before.body.balancePaise)
+  assert.equal((await api("GET", "/api/superadmin/wallet", null, tSA)).body.escrowRupees, treasuryBefore.body.escrowRupees)
+})
+await step("a failed escrow credit rolls back the wallet debit, booking and hold consumption", async () => {
+  const { payload } = await prepareBooking("15")
+  const before = (await api("GET", "/api/wallet/balance", null, tCust)).body.balancePaise
+  const where = { systemKey: "ESCROW" }
+  await prisma.wallet.update({ where, data: { isActive: false } })
+  try {
+    const result = await api("POST", "/api/bookings", { ...payload, paymentProvider: "WALLET" }, tCust)
+    assert.ok(result.status >= 400)
+    assert.equal((await api("GET", "/api/wallet/balance", null, tCust)).body.balancePaise, before)
+    assert.equal(await prisma.walletTransaction.count({ where: { referenceId: payload.booking.id } }), 0)
+    assert.equal(await prisma.booking.count({ where: { id: payload.booking.id } }), 0)
+    const hold = await prisma.temporarySlotHold.findUniqueOrThrow({ where: { id: payload.holdId } })
+    assert.equal(hold.status, "ACTIVE")
+  } finally {
+    await prisma.wallet.update({ where, data: { isActive: true } })
+  }
+})
+
+await step("a paid booking moves through manager review, Operations approval and driver handover", async () => {
+  const path = `/api/bookings/${walletBooking.id}`
+  assert.equal((await api("POST", `${path}/admin-decide`, { confirm: true }, tAdmin)).status, 409)
+  assert.equal((await api("POST", `${path}/assign-driver`, {}, tDriver)).status, 409)
+  const reviewed = await api("POST", `${path}/manager-decide`, { confirm: true, managerName: "Ignored display name" }, tMgr)
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body))
+  assert.equal(reviewed.body.booking.managerApproval.userId, mgr.id)
+  assert.equal(reviewed.body.booking.status, "Admin Review")
+  assert.equal((await api("POST", `${path}/manager-decide`, { confirm: false }, tMgr)).status, 409)
+  const confirmed = await api("POST", `${path}/admin-decide`, { confirm: true }, tAdmin)
+  assert.equal(confirmed.status, 200)
+  assert.equal(confirmed.body.booking.adminApproval.userId, admin.id)
+  assert.equal(confirmed.body.booking.status, "Confirmed")
+  assert.equal((await api("POST", `${path}/assign-driver`, { driverId: admin.id }, tDriver)).status, 200)
+  const assigned = await prisma.booking.findUniqueOrThrow({ where: { id: walletBooking.id } })
+  assert.equal(assigned.driverId, driver.id)
+  assert.equal((await api("POST", `${path}/advance-stage`, {}, tDriver)).status, 409)
+  const boarded = await api("POST", `${path}/handover-bovine`, {}, tMgr)
+  assert.equal(boarded.status, 200)
+  assert.equal(boarded.body.booking.bovineHandedOver, true)
+  assert.equal(boarded.body.booking.status, "Confirmed")
+  const driverList = await api("GET", "/api/bookings", null, tDriver)
+  const customerList = await api("GET", "/api/bookings", null, tCust)
+  assert.equal(driverList.body.bookings.find((row) => row.id === walletBooking.id).handoverOtp, undefined)
+  const otp = customerList.body.bookings.find((row) => row.id === walletBooking.id).handoverOtp
+  assert.match(otp, /^\d{4}$/)
+  for (let stage = 3; stage <= 5; stage++) {
+    const result = await api("POST", `${path}/advance-stage`, {}, tDriver)
+    assert.equal(result.body.booking?.driverStage, stage, JSON.stringify(result.body))
+  }
+  assert.equal((await api("POST", `${path}/advance-stage`, {}, tDriver)).status, 403)
+  assert.equal((await api("POST", `${path}/verify-handover-otp`, { otp: "0000" }, tDriver)).status, 400)
+  const handover = await api("POST", `${path}/verify-handover-otp`, { otp }, tDriver)
+  assert.equal(handover.status, 200)
+  assert.equal(handover.body.booking.driverStage, 6)
 })
 
 console.log("\nEscrow")
@@ -354,6 +441,22 @@ await step("a failing email or SMS service never breaks the money action", async
   notify.__setTransports(null)
 })
 
+await step("fixed commission is snapshotted in rupees and only Super Admin can change it", async () => {
+  const path = `/api/gosalas/${gosala.id}`
+  const changed = await api("PUT", path, { commissionType: "fixed", commissionValue: 400 }, tSA)
+  assert.equal(changed.status, 200, JSON.stringify(changed.body))
+  await api("PUT", path, { commissionType: "percentage", commissionValue: 99 }, tAdmin)
+  const booking = await book("RAZORPAY", "14")
+  const before = await prisma.bookingSettlement.findUniqueOrThrow({ where: { bookingId: booking.id } })
+  assert.equal(before.platformPaise, 40000n)
+  assert.equal(before.managerPaise, BigInt(booking.total - booking.tax) * 40n)
+  assert.equal(before.platformPaise + before.managerPaise + before.adminPaise + before.taxPaise, before.grossPaise)
+  assert.equal((await api("PUT", path, { commissionType: "fixed", commissionValue: 800 }, tSA)).status, 200)
+  const list = await api("GET", "/api/superadmin/settlements", null, tSA)
+  assert.equal(list.body.settlements.find((row) => row.id === before.id).platformRupees, 400)
+})
+
+globalThis.fetch = originalFetch
 await prisma.$disconnect()
 console.log(`\n${passed} passed, ${failed.length} failed`)
 if (failed.length) {

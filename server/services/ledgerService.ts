@@ -113,6 +113,11 @@ export async function postEntry(tx: Tx, e: EntryInput): Promise<EntryResult> {
 
   const existing = await tx.walletTransaction.findUnique({ where: { idempotencyKey: e.idempotencyKey } })
   if (existing) {
+    if (existing.walletId !== e.walletId || existing.type !== e.type ||
+        existing.amountPaise !== e.amountPaise || existing.purpose !== e.purpose ||
+        (existing.referenceId ?? null) !== (e.referenceId ?? null)) {
+      throw new LedgerError("This transaction reference is already in use", "CONFLICT")
+    }
     if (existing.status !== "SUCCESS") {
       throw new LedgerError(`Entry ${e.idempotencyKey} previously ended in ${existing.status}`, "CONFLICT")
     }

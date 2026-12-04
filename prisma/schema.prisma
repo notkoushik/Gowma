@@ -432,6 +432,7 @@ model MasterPricingConfig {
   taxPct                  Float    @default(12.0)
   commissionPct           Float    @default(20.0)
   maxDurationMin          Int      @default(240)
+  maxRadiusKm             Int      @default(500)
   bufferMin               Int      @default(30)
   rounding                String   @default("Nearest ₹10")
   samagriGaushalaCutPct   Float?   @default(90.0)
@@ -767,4 +768,30 @@ model WalletAuditLog {
   @@index([actorId])
   @@index([targetType, targetId])
   @@map("wallet_audit_logs")
+}
+
+model OperationalRegionRecord {
+  id          String   @id
+  districtKey String   @unique
+  data        Json
+  updatedAt   DateTime @updatedAt
+
+  @@map("operational_region_records")
+}
+
+model OperationalMigrationRecord {
+  id        String   @id
+  data      Json
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("operational_migration_records")
+}
+
+model OperationalHubRecord {
+  id   String @id
+  key  String @unique
+  data Json
+
+  @@map("operational_hub_records")
 }

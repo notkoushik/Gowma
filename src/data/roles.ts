@@ -19,7 +19,7 @@ export type Role = {
   icon: LucideIcon
   summary: string
   duties: string[]
-  workflow?: { label: string steps: string[] }
+  workflow?: { label: string; steps: string[] }
 }
 
 export const roles: Role[] = [

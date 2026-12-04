@@ -1,7 +1,6 @@
 import { prisma } from "./prisma.ts"
 
 export interface UserRichMeta {
-  password?: string
   customerData?: {
     address?: string
     city?: string
@@ -82,8 +81,9 @@ async function initMetaStore() {
     })
     for (const u of users) {
       if (u.metadata && typeof u.metadata === "object") {
-        if (u.id) metaStore[u.id.toLowerCase()] = u.metadata as UserRichMeta
-        if (u.email) metaStore[u.email.toLowerCase()] = u.metadata as UserRichMeta
+        const { password: _discardedPassword, ...safeMeta } = u.metadata as Record<string, unknown>
+        if (u.id) metaStore[u.id.toLowerCase()] = safeMeta as UserRichMeta
+        if (u.email) metaStore[u.email.toLowerCase()] = safeMeta as UserRichMeta
       }
     }
     isInitialized = true
@@ -98,36 +98,38 @@ initMetaStore().catch(() => {})
 export function getUserMeta(identifier: string): UserRichMeta {
   if (!identifier) return {}
   const key = identifier.trim().toLowerCase()
-  return metaStore[key] || {}
+  const { password: _discardedPassword, ...safeMeta } = (metaStore[key] || {}) as UserRichMeta & { password?: string }
+  return safeMeta
 }
 
 export function saveUserMeta(identifier: string, patch: Partial<UserRichMeta>) {
   if (!identifier) return
   const key = identifier.trim().toLowerCase()
-  const existing = metaStore[key] || {}
+  const { password: _discardedPassword, ...existing } = (metaStore[key] || {}) as UserRichMeta & { password?: string }
+  const { password: _ignoredPassword, ...safePatch } = patch as Partial<UserRichMeta> & { password?: string }
   const updated: UserRichMeta = {
     ...existing,
-    ...patch,
-    customerData: patch.customerData
-      ? { ...(existing.customerData || {}), ...patch.customerData }
+    ...safePatch,
+    customerData: safePatch.customerData
+      ? { ...(existing.customerData || {}), ...safePatch.customerData }
       : existing.customerData,
-    driverData: patch.driverData
-      ? { ...(existing.driverData || {}), ...patch.driverData }
+    driverData: safePatch.driverData
+      ? { ...(existing.driverData || {}), ...safePatch.driverData }
       : existing.driverData,
-    managerData: patch.managerData
-      ? { ...(existing.managerData || {}), ...patch.managerData }
+    managerData: safePatch.managerData
+      ? { ...(existing.managerData || {}), ...safePatch.managerData }
       : existing.managerData,
-    adminData: patch.adminData
-      ? { ...(existing.adminData || {}), ...patch.adminData }
+    adminData: safePatch.adminData
+      ? { ...(existing.adminData || {}), ...safePatch.adminData }
       : existing.adminData,
-    bankDetails: patch.bankDetails
-      ? { ...(existing.bankDetails || {}), ...patch.bankDetails }
+    bankDetails: safePatch.bankDetails
+      ? { ...(existing.bankDetails || {}), ...safePatch.bankDetails }
       : existing.bankDetails,
-    assignedRegion: patch.assignedRegion !== undefined
-      ? patch.assignedRegion
+    assignedRegion: safePatch.assignedRegion !== undefined
+      ? safePatch.assignedRegion
       : existing.assignedRegion,
-    migrationHistory: patch.migrationHistory !== undefined
-      ? patch.migrationHistory
+    migrationHistory: safePatch.migrationHistory !== undefined
+      ? safePatch.migrationHistory
       : existing.migrationHistory,
   }
 

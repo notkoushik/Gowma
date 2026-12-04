@@ -3,6 +3,12 @@ import crypto from "node:crypto"
 
 const prisma = new PrismaClient()
 
+function profileMetadata(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {}
+  const { password, ...profile } = value
+  return profile
+}
+
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex")
   const derived = crypto.scryptSync(password, salt, 64)
@@ -70,7 +76,6 @@ async function seed() {
         password: hashPassword("SuperAdmin@2026!"),
         isActive: true,
         metadata: {
-          password: "SuperAdmin@2026!",
           adminData: {
             adminId: "GMA-SA-0001",
             department: "Apex Executive Council",
@@ -108,7 +113,7 @@ async function seed() {
             isActive: true,
             password: existing.password || sa.password,
             metadata: {
-              ...(typeof existing.metadata === "object" && existing.metadata ? existing.metadata : {}),
+              ...profileMetadata(existing.metadata),
               ...(sa.metadata || {}),
             },
           },
@@ -127,7 +132,7 @@ async function seed() {
           uniqueId: "GMA-DEV-0223",
           role: "CUSTOMER",
           password: hashPassword("Koushik.git"),
-          metadata: { password: "Koushik.git" },
+          metadata: {},
         },
         {
           email: "driver@gomaa.in",
@@ -137,7 +142,6 @@ async function seed() {
           role: "DRIVER",
           password: hashPassword("Driver@2026!"),
           metadata: {
-            password: "Driver@2026!",
             driverData: {
               driverId: "GMA-DRV-3001",
               vehicleNumber: "TS-09-UB-4491",
@@ -164,7 +168,7 @@ async function seed() {
               isActive: true,
               password: passwordToSet,
               metadata: {
-                ...(typeof existing.metadata === "object" && existing.metadata ? existing.metadata : {}),
+                ...profileMetadata(existing.metadata),
                 ...(d.metadata || {}),
               },
             },
@@ -200,7 +204,6 @@ async function seed() {
         phone: "+91 98222 00101",
         password: hashPassword("OpsAdmin@2026!"),
         metadata: {
-          password: "OpsAdmin@2026!",
           adminData: {
             adminId: "GMA-OPS-0101",
             department: "Sanctuary Operations",
@@ -218,7 +221,6 @@ async function seed() {
         phone: "+91 98222 00102",
         password: hashPassword("OpsAdmin@2026!"),
         metadata: {
-          password: "OpsAdmin@2026!",
           adminData: {
             adminId: "GMA-OPS-0102",
             department: "Sanctuary Operations",
@@ -359,7 +361,6 @@ async function seed() {
         isActive: true,
         targetGosalaName: "Gaushala_01",
         metadata: {
-          password: "Manager@2026!",
           managerData: {
             managerId: "GMA-MGR-0101",
             qualification: "Senior Vedic Agronomist & Gosala Overseer",
@@ -379,7 +380,6 @@ async function seed() {
         isActive: true,
         targetGosalaName: "Gaushala_02",
         metadata: {
-          password: "Manager@2026!",
           managerData: {
             managerId: "GMA-MGR-0201",
             qualification: "Bovine Health & Sanctuary Care Lead",
@@ -399,7 +399,6 @@ async function seed() {
         isActive: true,
         targetGosalaName: "Gaushala_03",
         metadata: {
-          password: "Manager@2026!",
           managerData: {
             managerId: "GMA-MGR-0301",
             qualification: "Indigenous Breed Preservation Specialist",
@@ -645,6 +644,7 @@ async function seed() {
     }
 
     // 8. Seed the 2 Active Operational Bookings (Payment Verified, awaiting review / triage)
+    await prisma.masterPricingConfig.upsert({ where: { id: 1 }, update: {}, create: { id: 1 } })
     const devotee = await prisma.user.findFirst({
       where: { email: { equals: "devpulseorg@gmail.com", mode: "insensitive" } },
     })
@@ -753,7 +753,8 @@ async function seed() {
       }
     }
   } catch (err) {
-    console.warn("[Seed] Notice:", err.message)
+    console.error("[Seed] Failed:", err.message)
+    process.exitCode = 1
   } finally {
     await prisma.$disconnect()
   }

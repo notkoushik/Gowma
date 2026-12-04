@@ -21,6 +21,8 @@ logs/
 /.plugins/
 /.opencode-skills/
 .opencode/
+/.agents/
+/Testing/screenshots/
 server/data/backups/
 __pycache__/
 *.pyc

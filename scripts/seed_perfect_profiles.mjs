@@ -72,7 +72,6 @@ async function seedPerfectProfiles() {
       rawPassword: "SuperAdmin@2026!",
       initialBalanceRupees: 50000,
       metadata: {
-        password: "SuperAdmin@2026!",
         adminData: {
           adminId: "GMA-SA-0001",
           designation: "Platform Captain & Supreme Authority",
@@ -95,7 +94,6 @@ async function seedPerfectProfiles() {
       rawPassword: "OpsAdmin@2026!",
       initialBalanceRupees: 15000,
       metadata: {
-        password: "OpsAdmin@2026!",
         adminData: {
           adminId: "GMA-OPS-0101",
           designation: "Regional Operations Director",
@@ -116,7 +114,6 @@ async function seedPerfectProfiles() {
       rawPassword: "OpsAdmin@2026!",
       initialBalanceRupees: 10000,
       metadata: {
-        password: "OpsAdmin@2026!",
         adminData: {
           adminId: "GMA-OPS-0102",
           designation: "Zonal Operations Coordinator",
@@ -148,7 +145,6 @@ async function seedPerfectProfiles() {
         ifsc: "SBIN0001420",
       },
       metadata: {
-        password: "Manager@2026!",
         managerData: {
           managerId: "GMA-MGR-0101",
           gosala: "Gaushala_01",
@@ -178,7 +174,6 @@ async function seedPerfectProfiles() {
         ifsc: "HDFC0000456",
       },
       metadata: {
-        password: "Manager@2026!",
         managerData: {
           managerId: "GMA-MGR-0201",
           gosala: "Gaushala_02",
@@ -208,7 +203,6 @@ async function seedPerfectProfiles() {
         ifsc: "ICIC0001234",
       },
       metadata: {
-        password: "Manager@2026!",
         managerData: {
           managerId: "GMA-MGR-0301",
           gosala: "Gaushala_03",
@@ -231,7 +225,6 @@ async function seedPerfectProfiles() {
       rawPassword: "Koushik.git",
       initialBalanceRupees: 10000,
       metadata: {
-        password: "Koushik.git",
         customerData: {
           address: "14 Tulsi Nagar, Kondapur, Hyderabad",
           city: "Hyderabad",
@@ -252,7 +245,6 @@ async function seedPerfectProfiles() {
       rawPassword: "Driver@2026!",
       initialBalanceRupees: 3000,
       metadata: {
-        password: "Driver@2026!",
         driverData: {
           driverId: "GMA-DRV-3001",
           vehicleNumber: "MH-12-Q-4491",

@@ -42,8 +42,6 @@ export default function CustomerTrackingDossier({
 
   const isRejected =
     booking.status === "Rejected" ||
-    booking.status === "REJECTED" ||
-    booking.status === "DECLINED" ||
     booking.status === "Cancelled" ||
     booking.status === "Refunded" ||
     (booking.managerApproval && booking.managerApproval.confirmed === false)
@@ -55,15 +53,13 @@ export default function CustomerTrackingDossier({
   const isBovineBoarded = Boolean(
     booking.bovineHandedOver ||
       stage >= 2 ||
-      booking.status === "En Route" ||
-      booking.status === "At Altar" ||
       booking.status === "In Service",
   )
 
   const isArrived = stage === 5
   const isHandoverVerified = Boolean(booking.handoverOtpVerified || stage >= 6)
 
-  const otp = String(booking.handoverOtp || "4819")
+  const otp = booking.handoverOtp
   const driverName = booking.driver || "Pending Assignment"
   const driverPhone = booking.driverPhone || "+91 98490 23456"
   const vehiclePlate = booking.driverVehiclePlate || "TS 09 EA 4402"
@@ -73,6 +69,7 @@ export default function CustomerTrackingDossier({
   const totalTrips = booking.driverTotalTrips ?? 184
 
   const handleCopyOtp = () => {
+    if (!otp) return
     navigator.clipboard?.writeText(otp)
     setCopiedOtp(true)
     notify(`Handover OTP ${otp} copied to clipboard`, "ok")
@@ -389,7 +386,7 @@ export default function CustomerTrackingDossier({
 
             {/* 4-Box Large OTP Display */}
             <div className="flex items-center justify-center gap-2.5 py-1">
-              {otp.split("").map((digit, idx) => (
+              {(otp ?? "••••").split("").map((digit, idx) => (
                 <div
                   key={idx}
                   className="h-12 w-11 rounded-lg border-2 border-saffron bg-white text-saffron-deep font-mono text-[22px] font-bold grid place-items-center shadow-xs"
@@ -403,6 +400,7 @@ export default function CustomerTrackingDossier({
               <button
                 type="button"
                 onClick={handleCopyOtp}
+                disabled={!otp}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-paper border border-saffron/40 text-[12px] font-medium text-saffron-deep transition cursor-pointer shadow-2xs"
               >
                 {copiedOtp ? (
@@ -419,7 +417,7 @@ export default function CustomerTrackingDossier({
               </button>
 
               <div className="text-[11px] text-ink-faint text-right">
-                Pilot must verify code to begin seva
+                {otp ? "Pilot must verify the code to begin seva" : "Handover code unavailable"}
               </div>
             </div>
 
@@ -459,7 +457,7 @@ export default function CustomerTrackingDossier({
                   Security Delivery PIN
                 </div>
                 <div className="font-mono text-[18px] font-bold text-ink mt-0.5 tracking-widest">
-                  {revealedOtp ? otp : "• • • •"}
+                  {revealedOtp && otp ? otp : "• • • •"}
                 </div>
               </div>
 
@@ -467,6 +465,7 @@ export default function CustomerTrackingDossier({
                 <button
                   type="button"
                   onClick={() => setRevealedOtp((v) => !v)}
+                  disabled={!otp}
                   className="p-1.5 rounded text-ink-soft hover:text-ink hover:bg-card transition cursor-pointer"
                   title={revealedOtp ? "Hide OTP" : "Reveal OTP"}
                 >
@@ -475,6 +474,7 @@ export default function CustomerTrackingDossier({
                 <button
                   type="button"
                   onClick={handleCopyOtp}
+                  disabled={!otp}
                   className="p-1.5 rounded text-ink-soft hover:text-saffron-deep hover:bg-card transition cursor-pointer"
                   title="Copy OTP"
                 >

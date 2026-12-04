@@ -123,152 +123,57 @@ async function runTests() {
     assert(txHistory.body.transactions.length > 0, "Ledger contains recorded top-up transaction")
 
     // -------------------------------------------------------------
-    // [TEST 6] Anti-Payment-Replay on Seva Bookings
-    // -------------------------------------------------------------
-    console.log("\n[TEST 6] Testing Anti-Payment-Replay Protection on Bookings...")
-    // Find an existing completed booking with a paymentId
-    const existingBooking = await prisma.booking.findFirst({
-      where: { paymentId: { not: null } },
-      select: { id: true, paymentId: true, paymentOrderId: true },
-    })
-    assert(Boolean(existingBooking), `Found existing reference booking: ${existingBooking.id}`)
-
-    // Calculate a valid quote for a new booking
-    const quoteRes = await req("POST", "/api/pricing/calculate", {
-      baseRate: 3500,
-      durationMin: 60,
-      distanceKm: 5,
-      addonsCost: 0,
-      animal: "Gauri (Gir Cow)",
-      gosala: "Sri Surabhi Gaushala",
+    // [TEST 6] Confirm a Razorpay payment once and reject its reuse on another slot.
+    const service = await harness.createBookableService()
+    const customerHeaders = { authorization: `Bearer ${customerToken}` }
+    async function prepareBooking(daysAhead) {
+      const { quote, booking } = await harness.getBookingQuote(service, customerHeaders, customer.name)
+      if (quote.status !== 200) throw new Error(quote.body.error)
+      const date = new Date(Date.now() + daysAhead * 86400000).toISOString().slice(0, 10)
+      const holdRes = await req("POST", "/api/hold", {
+        animal: service.animal.id, date, start: "11:00", durationMin: 60,
+      }, customerToken)
+      if (holdRes.status !== 200) throw new Error(holdRes.body.error)
+      return {
+        quoteToken: quote.body.quoteToken, holdId: holdRes.body.hold.id,
+        booking: { ...booking, date, start: "11:00", end: "12:00" },
+      }
+    }
+    const first = await prepareBooking(7)
+    const order = await req("POST", "/api/payments/razorpay/order", {
+      quoteToken: first.quoteToken, holdId: first.holdId,
     }, customerToken)
-    assert(quoteRes.status === 200, "Obtained legitimate server quote")
-    const quoteToken = quoteRes.body.quoteToken
+    assert(order.status === 201, "Created Razorpay order for a held slot")
+    const orderId = order.body.orderId
+    const paymentId = `pay_test_booking_${harness.testRunId}`
+    const payment = {
+      paymentId, orderId, amountPaise: Math.round(first.booking.total * 100),
+      signature: crypto.createHmac("sha256", secret).update(`${orderId}|${paymentId}`).digest("hex"),
+    }
+    const firstBooking = await req("POST", "/api/bookings", { ...first, payment }, customerToken)
+    assert(firstBooking.status === 201, "Razorpay booking succeeds with verified payment")
+    const next = await prepareBooking(8)
+    const replay = await req("POST", "/api/bookings", { ...next, payment }, customerToken)
+    assert(replay.status === 409 && replay.body.error.includes("already been applied"), "Previous payment cannot be applied to another booking")
 
-    // Create a slot hold
-    const holdRes = await req("POST", "/api/hold", {
-      animal: "Gauri (Gir Cow)",
-      date: "26 Sep 2026",
-      start: "11:00",
-      durationMin: 60,
-      customerName: customer.name,
+    // [TEST 7] A checkout rejected for a low balance can retry the same hold after top-up.
+    const walletBooking = { ...next, paymentProvider: "WALLET" }
+    const insufficient = await req("POST", "/api/bookings", walletBooking, customerToken)
+    assert(insufficient.status === 402, "Wallet checkout rejects an insufficient balance")
+    const topup = await req("POST", "/api/wallet/topup/order", { amountRupees: 10000 }, customerToken)
+    const topupOrder = topup.body.orderId
+    const topupPayment = `pay_test_topup_large_${harness.testRunId}`
+    const credit = await req("POST", "/api/wallet/topup/verify", {
+      paymentId: topupPayment,
+      orderId: topupOrder,
+      signature: crypto.createHmac("sha256", secret).update(`${topupOrder}|${topupPayment}`).digest("hex"),
+      amountPaise: 1000000,
     }, customerToken)
-    const holdId = holdRes.body.holdId || "HOLD-TEST-REPLAY"
-
-    // Attacker attempts to reuse existingBooking.paymentId for a new booking!
-    const attackerSignature = crypto.createHmac("sha256", secret).update(`${existingBooking.paymentOrderId}|${existingBooking.paymentId}`).digest("hex")
-    const replayBookingRes = await req("POST", "/api/bookings", {
-      quoteToken,
-      holdId,
-      payment: {
-        paymentId: existingBooking.paymentId,
-        orderId: existingBooking.paymentOrderId || "order_test_replay",
-        signature: attackerSignature,
-        amountPaise: Math.round(Number(quoteRes.body.total) * 100),
-      },
-      booking: {
-        id: "GMA-ATTACK-" + Date.now().toString().slice(-5),
-        customer: customer.name,
-        date: "26 Sep 2026",
-        start: "11:00",
-        end: "12:00",
-        durationMin: 60,
-        distanceKm: 5,
-        total: quoteRes.body.total,
-        base: quoteRes.body.base,
-        tax: quoteRes.body.tax,
-        transport: quoteRes.body.transport,
-        extraTime: quoteRes.body.extraTime,
-        addons: quoteRes.body.addons,
-        discount: 0,
-        commissionPct: quoteRes.body.commissionPct,
-        commissionSnapshot: quoteRes.body.commission,
-        freeKmSnapshot: quoteRes.body.freeKmSnapshot,
-        perKmSnapshot: quoteRes.body.perKmSnapshot,
-        extraUnitRateSnapshot: quoteRes.body.extraUnitRateSnapshot,
-        animal: "Gauri (Gir Cow)",
-        gosala: "Sri Surabhi Gaushala",
-      },
-    }, customerToken)
-    assert(replayBookingRes.status === 409, "Replaying existing booking paymentId is rejected with 409 Conflict")
-    assert(replayBookingRes.body.error.includes("already been applied"), "Error confirms payment proof was already applied to another booking")
-
-    // -------------------------------------------------------------
-    // [TEST 7] 1-Click Seva Booking via Wallet
-    // -------------------------------------------------------------
-    console.log("\n[TEST 7] Testing 1-Click Booking via Wallet (Atomic Debit)...")
-    const testDate = "15 Dec 2026"
-    const testSlotStart = "10:00"
-    const testSlotEnd = "11:00"
-
-    // Clean up any previous test holds or bookings for this isolated test slot
-    await prisma.temporarySlotHold.deleteMany({ where: { date: testDate } })
-    await prisma.booking.deleteMany({ where: { bookingDate: testDate } })
-
-    const walletHoldRes = await req("POST", "/api/hold", {
-      animal: "Gauri (Gir Cow)",
-      date: testDate,
-      start: testSlotStart,
-      durationMin: 60,
-      customerName: customer.name,
-    }, customerToken)
-    assert(walletHoldRes.status === 200, "Created temporary slot hold for wallet booking")
-    const walletHoldId = walletHoldRes.body.hold.id
-
-    const walletQuoteRes = await req("POST", "/api/pricing/calculate", {
-      baseRate: 3500,
-      durationMin: 60,
-      distanceKm: 5,
-      addonsCost: 0,
-      animal: "Gauri (Gir Cow)",
-      gosala: "Sri Surabhi Gaushala",
-    }, customerToken)
-    const walletQuoteToken = walletQuoteRes.body.quoteToken
-
-    // Ensure wallet has ample balance (₹10,000)
-    console.log("  • Ensuring wallet has sufficient balance for instant checkout...")
-    const topupBigId = "pay_test_topup_big_" + Date.now()
-    const topupBigSig = crypto.createHmac("sha256", secret).update(`order_big|${topupBigId}`).digest("hex")
-    await req("POST", "/api/wallet/topup/verify", {
-      paymentId: topupBigId,
-      orderId: "order_big",
-      signature: topupBigSig,
-      amountPaise: 1000000, // ₹10,000
-    }, customerToken)
-
-    const bookingId = "GMA-WLT-" + Date.now().toString().slice(-5)
-    const walletBookingRes = await req("POST", "/api/bookings", {
-      quoteToken: walletQuoteToken,
-      holdId: walletHoldId,
-      paymentProvider: "WALLET",
-      booking: {
-        id: bookingId,
-        customer: customer.name,
-        date: testDate,
-        start: testSlotStart,
-        end: testSlotEnd,
-        durationMin: 60,
-        distanceKm: 5,
-        total: walletQuoteRes.body.total,
-        base: walletQuoteRes.body.base,
-        tax: walletQuoteRes.body.tax,
-        transport: walletQuoteRes.body.transport,
-        extraTime: walletQuoteRes.body.extraTime,
-        addons: walletQuoteRes.body.addons,
-        discount: 0,
-        commissionPct: walletQuoteRes.body.commissionPct,
-        commissionSnapshot: walletQuoteRes.body.commission,
-        freeKmSnapshot: walletQuoteRes.body.freeKmSnapshot,
-        perKmSnapshot: walletQuoteRes.body.perKmSnapshot,
-        extraUnitRateSnapshot: walletQuoteRes.body.extraUnitRateSnapshot,
-        animal: "Gauri (Gir Cow)",
-        gosala: "Sri Surabhi Gaushala",
-      },
-    }, customerToken)
-
-    assert(walletBookingRes.status === 201, "Wallet booking succeeds with 201 Created")
-    assert(walletBookingRes.body.booking?.paymentProvider === "WALLET", "Booking reflects paymentProvider === 'WALLET'")
-    assert(Boolean(walletBookingRes.body.booking?.walletTxId), `Booking links to walletTxId: ${walletBookingRes.body.booking?.walletTxId}`)
+    assert(credit.status === 200, "Wallet top-up succeeds")
+    const walletResult = await req("POST", "/api/bookings", walletBooking, customerToken)
+    assert(walletResult.status === 201, "Wallet checkout succeeds on the original hold after top-up")
+    assert(walletResult.body.booking?.paymentProvider === "WALLET", "Booking reflects wallet payment")
+    assert(Boolean(walletResult.body.booking?.walletTxId), "Booking links to the wallet transaction")
 
     console.log("\n" + "=".repeat(80))
     console.log(`QA TEST RESULTS: ${passed} PASSED, ${failed} FAILED`)

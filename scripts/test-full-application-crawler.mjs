@@ -27,10 +27,28 @@ function resolveChromePath() {
 const CHROME_PATH = resolveChromePath()
 const TARGET_URL = process.argv[2]?.startsWith("http")
   ? process.argv[2]
-  : process.env.TEST_TARGET_URL || "https://gowma.vercel.app"
+  : process.env.TEST_TARGET_URL || "http://127.0.0.1:4173"
 
 async function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function signIn(page, role, email, password) {
+  if (!email || !password) throw new Error(`Supply crawler credentials for ${role}`)
+  await page.goto(new URL("/admin", TARGET_URL).href, { waitUntil: "domcontentloaded" })
+  await page.waitForSelector('form input[type="password"]', { visible: true })
+  await page.type('form input[type="text"]', email)
+  await page.type('form input[type="password"]', password)
+  const [response] = await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/auth/admin-login" && res.request().method() === "POST"),
+    page.click('form button[type="submit"]'),
+  ])
+  if (!response.ok()) throw new Error(`Login for ${role} returned HTTP ${response.status()}`)
+  await page.waitForFunction(expected => location.hash.startsWith("#" + expected + "/") && document.querySelector("h1"), {}, role)
+}
+
+async function verifyHeading(page, fragment) {
+  await page.waitForFunction(word => Array.from(document.querySelectorAll("h1")).some(el => el.innerText.includes(word)), { timeout: 15000 }, fragment)
 }
 
 const auditLog = {
@@ -77,15 +95,12 @@ async function runApplicationCrawler() {
     })
 
     // 3. Trap 5xx / 4xx API network failures
-    page.on("response", async (res) => {
-      const url = res.url()
+    page.on("response", (res) => {
+      const url = new URL(res.url())
       const status = res.status()
-      if (url.includes("/api/") && status >= 400 && !url.includes("/api/auth/verify-otp")) {
-        if (status >= 500) {
-          const bodyText = await res.text().catch(() => "")
-          console.error(`  [CRITICAL API 5xx ERROR]: ${status} ${url} - Response Body: ${bodyText}`)
-          auditLog.networkErrors.push({ status, url, page: page.url(), body: bodyText })
-        }
+      if (url.origin === new URL(TARGET_URL).origin && url.pathname.startsWith("/api/") && status >= 400) {
+        console.error(`  [API ERROR]: ${status} ${url.pathname}`)
+        auditLog.networkErrors.push({ status, url: url.pathname, page: page.url() })
       }
     })
 
@@ -95,23 +110,11 @@ async function runApplicationCrawler() {
     console.log("[STAGE 1] Testing Mobile Viewport (iPhone SE 375 x 667)...")
     await page.setViewport({ width: 375, height: 667, isMobile: true, hasTouch: true })
 
-    console.log("  1.1 Navigating to Login Page...")
-    await page.goto(`${TARGET_URL}/#/login`, { waitUntil: "networkidle2", timeout: 30000 })
-    await sleep(2000)
+    const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(TARGET_URL).hostname)
+    await signIn(page, "admin",
+      process.env.CRAWLER_ADMIN_EMAIL || (local && "admin@gomaa.in"),
+      process.env.CRAWLER_ADMIN_PASSWORD || (local && "OpsAdmin@2026!"))
     auditLog.pagesVisited++
-
-    console.log("  1.2 Logging in as Operations Admin (alt.yq-fs88dj2@yopmail.com)...")
-    const emailInput = await page.$('input[type="text"], input[type="email"]')
-    const passInput = await page.$('input[type="password"]')
-    if (emailInput && passInput) {
-      await emailInput.click({ clickCount: 3 })
-      await emailInput.type("alt.yq-fs88dj2@yopmail.com")
-      await passInput.click({ clickCount: 3 })
-      await passInput.type("GomaaAdmin@2026!")
-      const submitBtn = await page.$('button[type="submit"]')
-      if (submitBtn) await submitBtn.click()
-    }
-    await sleep(4000)
 
     // =========================================================================
     // STAGE 2: DESKTOP AUDIT & FULL ROUTE TRAVERSAL
@@ -120,19 +123,19 @@ async function runApplicationCrawler() {
     await page.setViewport({ width: 1440, height: 900 })
 
     const adminRoutes = [
-      { id: "overview", url: `${TARGET_URL}/#/admin/overview`, name: "Operations Overview" },
-      { id: "gosalas", url: `${TARGET_URL}/#/admin/gosalas`, name: "Sanctuary Directory & Facilities" },
-      { id: "managers", url: `${TARGET_URL}/#/admin/managers`, name: "Gosala Managers Governance" },
-      { id: "bookings", url: `${TARGET_URL}/#/admin/bookings`, name: "Bookings & Devotee Triage" },
-      { id: "animals", url: `${TARGET_URL}/#/admin/animals`, name: "Sacred Herd & Cattle Roster" },
-      { id: "wallet", url: `${TARGET_URL}/#/admin/wallet`, name: "Regional Treasury & Manager Wallets" },
-      { id: "availability", url: `${TARGET_URL}/#/admin/availability`, name: "Availability & Fleet" },
+      { id: "overview", heading: "Operations", url: `${TARGET_URL}/#/admin/overview`, name: "Operations Overview" },
+      { id: "gosalas", heading: "Gaushalas Network", url: `${TARGET_URL}/#/admin/gosalas`, name: "Sanctuary Directory & Facilities" },
+      { id: "managers", heading: "Custodians", url: `${TARGET_URL}/#/admin/managers`, name: "Gosala Managers Governance" },
+      { id: "bookings", heading: "Bookings Audit", url: `${TARGET_URL}/#/admin/bookings`, name: "Bookings & Devotee Triage" },
+      { id: "animals", heading: "Sacred Herd", url: `${TARGET_URL}/#/admin/animals`, name: "Sacred Herd & Cattle Roster" },
+      { id: "wallet", heading: "Regional Treasury", url: `${TARGET_URL}/#/admin/wallet`, name: "Regional Treasury & Manager Wallets" },
+      { id: "availability", heading: "Availability", url: `${TARGET_URL}/#/admin/availability`, name: "Availability & Fleet" },
     ]
 
     for (const route of adminRoutes) {
       console.log(`  Visiting: ${route.name} (${route.url})...`)
       await page.goto(route.url, { waitUntil: "networkidle2", timeout: 30000 })
-      await sleep(2000)
+      await verifyHeading(page, route.heading)
       auditLog.pagesVisited++
     }
 
@@ -141,7 +144,7 @@ async function runApplicationCrawler() {
     // =========================================================================
     console.log("\n[STAGE 3] Deep-Dive Audit: Regional Treasury & 80/20 Ledger (/#/admin/ledger)...")
     await page.goto(`${TARGET_URL}/#/admin/ledger`, { waitUntil: "networkidle2", timeout: 30000 })
-    await sleep(2500)
+    await verifyHeading(page, "Revenue Ledger")
     auditLog.pagesVisited++
 
     // Interactively find and click each Gaushala filter button on the ledger
@@ -172,6 +175,7 @@ async function runApplicationCrawler() {
       const text = document.body.innerText
       return text.includes("Gaushala Account Scope:") && (text.includes("Financial Summary") || text.includes("Consolidated"))
     })
+    if (!scopeRendered) throw new Error("The ledger scope and financial summary did not render")
     console.log(`  Scope & Financial Ledger Header Rendered: ${scopeRendered ? "YES" : "NO"}`)
 
     // Test Navigation to Gaushala Profile
@@ -185,6 +189,8 @@ async function runApplicationCrawler() {
       }
       return false
     })
+    if (!hasJumpButton) throw new Error("Ledger profile link missing for seeded gaushala")
+    await verifyHeading(page, "Gaushalas Network")
     console.log(`  Jump button interacted: ${hasJumpButton ? "YES" : "NO"}`)
     await sleep(2000)
     auditLog.interactionsTested++
@@ -196,29 +202,18 @@ async function runApplicationCrawler() {
     await page.evaluate(() => {
       try { localStorage.clear() } catch {}
     })
-    await page.goto(`${TARGET_URL}/#/login`, { waitUntil: "networkidle2", timeout: 30000 })
-    await sleep(2000)
-
-    const emailInputSA = await page.$('input[type="text"], input[type="email"]')
-    const passInputSA = await page.$('input[type="password"]')
-    if (emailInputSA && passInputSA) {
-      await emailInputSA.click({ clickCount: 3 })
-      await emailInputSA.type("superadmin@gomaa.in")
-      await passInputSA.click({ clickCount: 3 })
-      await passInputSA.type("SuperAdmin@2026!")
-      const submitBtn = await page.$('button[type="submit"]')
-      if (submitBtn) await submitBtn.click()
-    }
-    await sleep(4000)
+    await signIn(page, "super_admin",
+      process.env.CRAWLER_SUPERADMIN_EMAIL || (local && "superadmin@gomaa.in"),
+      process.env.CRAWLER_SUPERADMIN_PASSWORD || (local && "SuperAdmin@2026!"))
 
     console.log("  Visiting Super Admin Master Pricing & Economics...")
     await page.goto(`${TARGET_URL}/#/super_admin/pricing`, { waitUntil: "networkidle2", timeout: 30000 })
-    await sleep(2500)
+    await verifyHeading(page, "Pricing")
     auditLog.pagesVisited++
 
     console.log("  Visiting Super Admin Treasury Settlements...")
     await page.goto(`${TARGET_URL}/#/super_admin/settlements`, { waitUntil: "networkidle2", timeout: 30000 })
-    await sleep(2500)
+    await verifyHeading(page, "Settlements")
     auditLog.pagesVisited++
 
     // =========================================================================
@@ -230,7 +225,7 @@ async function runApplicationCrawler() {
     console.log(`  • Total Unique Pages Crawled:       ${auditLog.pagesVisited}`)
     console.log(`  • Interactive Journeys Tested:      ${auditLog.interactionsTested}`)
     console.log(`  • Uncaught Browser Exceptions:      ${auditLog.uncaughtExceptions.length}`)
-    console.log(`  • Critical API 5xx Errors:          ${auditLog.networkErrors.length}`)
+    console.log(`  • Failed API requests:             ${auditLog.networkErrors.length}`)
     console.log(`  • Filtered Console Errors:          ${auditLog.consoleErrors.length}`)
 
     if (auditLog.networkErrors.length > 0) {
@@ -243,7 +238,7 @@ async function runApplicationCrawler() {
       auditLog.uncaughtExceptions.forEach((e) => console.log(`  - ${e.message} at ${e.location}`))
     }
 
-    if (auditLog.networkErrors.length === 0 && auditLog.uncaughtExceptions.length === 0) {
+    if (auditLog.networkErrors.length === 0 && auditLog.uncaughtExceptions.length === 0 && auditLog.consoleErrors.length === 0) {
       console.log("\n✅ ALL APPLICATION PAGES CRAWLED CLEANLY WITH 0 ERRORS AND 0 CRASHES!")
     } else {
       process.exitCode = 1

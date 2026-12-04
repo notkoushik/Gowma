@@ -1,11 +1,11 @@
 import fs from "fs"
 import path from "path"
 import { prisma } from "../prisma.ts"
-import { getUserMeta, saveUserMeta } from "../userMeta.ts"
-import { getGosalaMeta, saveGosalaMeta } from "../gosalaMeta.ts"
+import { getGosalaMeta } from "../gosalaMeta.ts"
+import { runLedgerTx, type Tx } from "./ledgerService.ts"
+import { metadataObject } from "./animalRecords.ts"
 import {
   adminCreateUser,
-  generateGuaranteedUniqueId,
 } from "../auth/authService.ts"
 import { getAllOperationalHubs } from "./hubService.ts"
 import { getDefaultZoneForState } from "../data/indiaGeoData.ts"
@@ -93,73 +93,37 @@ const MIGRATION_HISTORY_FILE = path.resolve(
   "server/data/migration_history.json",
 )
 
-let customRegionsCache: OperationalRegion[] = []
-let isRegionsLoaded = false
-
-function ensureRegionsLoaded(): void {
-  if (isRegionsLoaded) return
-  try {
-    if (fs.existsSync(CUSTOM_REGIONS_FILE)) {
-      const raw = fs.readFileSync(CUSTOM_REGIONS_FILE, "utf-8")
-      customRegionsCache = JSON.parse(raw)
-    } else {
-      customRegionsCache = []
-    }
-  } catch (err) {
-    console.warn("[regionalService] Failed to load custom regions:", err)
-    customRegionsCache = []
-  }
-  isRegionsLoaded = true
+function readLegacyFile<T>(file: string): T[] {
+  if (!fs.existsSync(file)) return []
+  const rows: unknown = JSON.parse(fs.readFileSync(file, "utf8"))
+  if (!Array.isArray(rows)) throw new Error("Invalid legacy operations data")
+  return rows as T[]
 }
 
-function persistCustomRegions(): void {
-  try {
-    const dir = path.dirname(CUSTOM_REGIONS_FILE)
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(
-      CUSTOM_REGIONS_FILE,
-      JSON.stringify(customRegionsCache, null, 2),
-      "utf-8",
-    )
-  } catch (err) {
-    console.warn("[regionalService] Failed to persist custom regions:", err)
-  }
-}
+const districtKey = (state: string, district: string) => `${state.trim().toLowerCase()}::${district.trim().toLowerCase()}`
 
-function loadMigrationHistory(): DataMigrationRecord[] {
-  try {
-    if (fs.existsSync(MIGRATION_HISTORY_FILE)) {
-      const raw = fs.readFileSync(MIGRATION_HISTORY_FILE, "utf-8")
-      return JSON.parse(raw)
-    }
-  } catch (err) {
-    console.warn("[regionalService] Failed to load migration history:", err)
-  }
-  return []
-}
-
-function saveMigrationHistory(history: DataMigrationRecord[]): void {
-  try {
-    const dir = path.dirname(MIGRATION_HISTORY_FILE)
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(
-      MIGRATION_HISTORY_FILE,
-      JSON.stringify(history, null, 2),
-      "utf-8",
-    )
-  } catch (err) {
-    console.warn("[regionalService] Failed to persist migration history:", err)
-  }
+async function saveRegion(db: Tx, region: OperationalRegion) {
+  const data = JSON.parse(JSON.stringify(region))
+  const row = await db.operationalRegionRecord.upsert({
+    where: { districtKey: districtKey(region.state, region.district) },
+    create: { id: region.id, districtKey: districtKey(region.state, region.district), data },
+    update: { data },
+  })
+  return { ...region, id: row.id }
 }
 
 /**
  * Returns all registered Operational Regions (combining curated baseline hubs and custom regions)
  */
-export async function getAllOperationalRegions(): Promise<OperationalRegion[]> {
-  ensureRegionsLoaded()
+export async function getAllOperationalRegions(db: Tx = prisma): Promise<OperationalRegion[]> {
+  const stored = await db.operationalRegionRecord.findMany()
+  const regionOverrides = stored.map((row) => ({ ...(row.data as unknown as OperationalRegion), id: row.id }))
+  const keys = new Set(stored.map((row) => row.districtKey))
+  const legacy = readLegacyFile<OperationalRegion>(CUSTOM_REGIONS_FILE)
+    .filter((region) => !keys.has(districtKey(region.state, region.district)))
 
   // Baseline regions from curated hubs
-  const baselineHubs = getAllOperationalHubs()
+  const baselineHubs = await getAllOperationalHubs(db)
   const baselineRegions: OperationalRegion[] = baselineHubs.map((h) => ({
     id: h.id,
     state: h.state,
@@ -177,7 +141,7 @@ export async function getAllOperationalRegions(): Promise<OperationalRegion[]> {
     isCustom: !!h.isCustom,
   }))
 
-  const combined = [...customRegionsCache]
+  const combined = [...regionOverrides, ...legacy]
   for (const b of baselineRegions) {
     if (!combined.some((c) => c.id === b.id)) {
       combined.push(b)
@@ -186,16 +150,16 @@ export async function getAllOperationalRegions(): Promise<OperationalRegion[]> {
 
   // Cross-reference with operational admins in DB
   try {
-    const opsAdmins = await prisma.user.findMany({
-      where: { role: "OPERATIONS_ADMIN" },
+    const opsAdmins = await db.user.findMany({
+      where: { role: "OPERATIONS_ADMIN", isActive: true },
       select: { id: true, name: true, email: true, phone: true, metadata: true },
     })
 
     for (const r of combined) {
-      if (!r.assignedAdminId) {
+      if (!r.assignedAdminId && !keys.has(districtKey(r.state, r.district))) {
         // Check if any admin has this region assigned in userMeta
         const matchingAdmin = opsAdmins.find((a) => {
-          const meta = getUserMeta(a.email || a.id)
+          const meta = metadataObject(a.metadata)
           return (
             meta.assignedRegion?.id === r.id ||
             (meta.assignedRegion?.state === r.state &&
@@ -249,207 +213,77 @@ export async function createOperationalRegion(payload: {
   pincodePrefixes?: string[]
   assignedAdminId?: string | null
 }): Promise<OperationalRegion> {
-  ensureRegionsLoaded()
-
-  const cleanState = (payload.state || "").trim()
-  const cleanDistrict = (payload.district || "").trim()
-  if (!cleanState) {
-    throw new Error("State is required to register an operational region.")
-  }
-  if (!cleanDistrict) {
-    throw new Error("District is required to register an operational region.")
-  }
-
-  const cleanName = (
-    payload.name || `${cleanDistrict} (${cleanState}) Regional Belt`
-  ).trim()
-  const zone = payload.zone || getDefaultZoneForState(cleanState)
-
-  const slug = `${cleanDistrict
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, "")}-${Date.now().toString(36).slice(-4)}`
-  const regionId = `reg-${cleanState.slice(0, 2).toLowerCase()}-${slug}`
-
-  let assignedAdminName: string | null = null
-  let assignedAdminEmail: string | null = null
-  let assignedAdminPhone: string | null = null
-
-  if (payload.assignedAdminId) {
-    const admin = await prisma.user.findUnique({
-      where: { id: payload.assignedAdminId },
-    })
-    if (admin) {
-      assignedAdminName = admin.name
-      assignedAdminEmail = admin.email
-      assignedAdminPhone = admin.phone
+  const state = (payload.state || "").trim()
+  const district = (payload.district || "").trim()
+  if (!state || !district) throw new Error("State and district are required")
+  return runLedgerTx(async (tx) => {
+    const previous = (await getAllOperationalRegions(tx)).find((region) =>
+      districtKey(region.state, region.district) === districtKey(state, district))
+    const region: OperationalRegion = {
+      id: previous?.id ?? `reg-${crypto.randomUUID()}`,
+      state, district,
+      name: payload.name?.trim() || previous?.name || `${district} (${state}) Regional Belt`,
+      zone: payload.zone ?? previous?.zone ?? getDefaultZoneForState(state),
+      defaultMaxRadiusKm: Math.max(10, Math.min(150, Number(payload.defaultMaxRadiusKm) || previous?.defaultMaxRadiusKm || 35)),
+      pincodePrefixes: payload.pincodePrefixes ?? previous?.pincodePrefixes ?? [],
+      assignedAdminId: previous?.assignedAdminId ?? null,
+      assignedAdminName: previous?.assignedAdminName ?? null,
+      assignedAdminEmail: previous?.assignedAdminEmail ?? null,
+      assignedAdminPhone: previous?.assignedAdminPhone ?? null,
+      assignedAt: previous?.assignedAt ?? null,
+      status: "Active",
+      createdAt: previous?.createdAt ?? new Date().toISOString(),
+      isCustom: true,
     }
-  }
-
-  // Strictly enforce 1 District = 1 Entry: update existing district if already present
-  const existingIdx = customRegionsCache.findIndex(
-    (c) =>
-      c.state.toLowerCase() === cleanState.toLowerCase() &&
-      c.district.toLowerCase() === cleanDistrict.toLowerCase(),
-  )
-
-  if (existingIdx !== -1) {
-    const existing = customRegionsCache[existingIdx]
-    existing.name = cleanName
-    existing.zone = zone
-    if (payload.assignedAdminId) {
-      existing.assignedAdminId = payload.assignedAdminId
-      existing.assignedAdminName = assignedAdminName
-      existing.assignedAdminEmail = assignedAdminEmail
-      existing.assignedAdminPhone = assignedAdminPhone
-      existing.assignedAt = new Date().toISOString()
-    }
-    persistCustomRegions()
-    if (payload.assignedAdminId) {
-      saveUserMeta(payload.assignedAdminId, {
-        assignedRegion: {
-          id: existing.id,
-          state: existing.state,
-          district: existing.district,
-          name: existing.name,
-          zone: existing.zone,
-        },
-      })
-    }
-    return existing
-  }
-
-  const newRegion: OperationalRegion = {
-    id: regionId,
-    state: cleanState,
-    district: cleanDistrict,
-    name: cleanName,
-    zone,
-    defaultMaxRadiusKm: Math.max(
-      10,
-      Math.min(150, Number(payload.defaultMaxRadiusKm) || 35),
-    ),
-    pincodePrefixes: Array.isArray(payload.pincodePrefixes)
-      ? payload.pincodePrefixes.filter(Boolean)
-      : [],
-    assignedAdminId: payload.assignedAdminId || null,
-    assignedAdminName,
-    assignedAdminEmail,
-    assignedAdminPhone,
-    assignedAt: payload.assignedAdminId ? new Date().toISOString() : null,
-    status: "Active",
-    createdAt: new Date().toISOString(),
-    isCustom: true,
-  }
-
-  customRegionsCache.unshift(newRegion)
-  persistCustomRegions()
-
-  // If assigned an admin, save into userMeta
-  if (payload.assignedAdminId) {
-    saveUserMeta(payload.assignedAdminId, {
-      assignedRegion: {
-        id: newRegion.id,
-        state: newRegion.state,
-        district: newRegion.district,
-        name: newRegion.name,
-        zone: newRegion.zone,
-      },
-    })
-  }
-
-  return newRegion
+    const saved = await saveRegion(tx, region)
+    return payload.assignedAdminId ? assignRegionAdmin(saved.id, payload.assignedAdminId, tx) : saved
+  })
 }
 
-/**
- * Assign or Unassign an Operational Admin to a Region
- */
 export async function assignRegionAdmin(
   regionId: string,
   adminId: string | null,
+  transaction?: Tx,
 ): Promise<OperationalRegion> {
-  ensureRegionsLoaded()
-
-  let region = customRegionsCache.find((r) => r.id === regionId)
-  if (!region) {
-    // If not in custom regions, promote from baseline
-    const all = await getAllOperationalRegions()
-    const baseline = all.find((r) => r.id === regionId)
-    if (!baseline) {
-      throw new Error(`Operational Region ${regionId} not found`)
+  const apply = async (tx: Tx) => {
+    const region = (await getAllOperationalRegions(tx)).find((row) => row.id === regionId)
+    if (!region) throw new Error("Operational region not found")
+    const admin = adminId ? await tx.user.findUnique({ where: { id: adminId } }) : null
+    if (adminId && (!admin?.isActive || admin.role !== "OPERATIONS_ADMIN")) {
+      throw new Error("Choose an active Operations Admin")
     }
-    region = { ...baseline, isCustom: true }
-    customRegionsCache.push(region)
-  }
-
-  // Previous admin unassignment if switching
-  const prevAdminId = region.assignedAdminId
-  if (prevAdminId && prevAdminId !== adminId) {
-    saveUserMeta(prevAdminId, { assignedRegion: undefined })
-  }
-
-  if (adminId) {
-    const admin = await prisma.user.findUnique({
-      where: { id: adminId },
-    })
-    if (!admin) {
-      throw new Error(`Operational Admin ${adminId} not found`)
+    if (region.assignedAdminId && region.assignedAdminId !== adminId) {
+      const previous = await tx.user.findUnique({ where: { id: region.assignedAdminId } })
+      if (previous) {
+        const previousMeta = metadataObject(previous.metadata)
+        if (previousMeta.assignedRegion?.id === regionId) {
+          const { assignedRegion, ...metadata } = previousMeta
+          await tx.user.update({ where: { id: previous.id }, data: { metadata } })
+        }
+      }
     }
-    if (admin.role !== "OPERATIONS_ADMIN") {
-      throw new Error("Target user is not an Operations Admin")
-    }
-
-    region.assignedAdminId = admin.id
-    region.assignedAdminName = admin.name
-    region.assignedAdminEmail = admin.email
-    region.assignedAdminPhone = admin.phone
-    region.assignedAt = new Date().toISOString()
-
-    saveUserMeta(admin.email, {
-      assignedRegion: {
-        id: region.id,
-        state: region.state,
-        district: region.district,
-        name: region.name,
-        zone: region.zone,
-      },
+    const saved = await saveRegion(tx, {
+      ...region, isCustom: true,
+      assignedAdminId: admin?.id ?? null,
+      assignedAdminName: admin?.name ?? null,
+      assignedAdminEmail: admin?.email ?? null,
+      assignedAdminPhone: admin?.phone ?? null,
+      assignedAt: admin ? new Date().toISOString() : null,
     })
-    saveUserMeta(admin.id, {
-      assignedRegion: {
-        id: region.id,
-        state: region.state,
-        district: region.district,
-        name: region.name,
-        zone: region.zone,
-      },
-    })
-
-    // Update any Gaushalas matching this region's name or state
-    await prisma.gosala
-      .updateMany({
-        where: {
-          OR: [
-            { region: { contains: region.name, mode: "insensitive" } },
-            { region: { contains: region.district, mode: "insensitive" } },
-          ],
-        },
-        data: {
-          adminId: admin.id,
-          adminEmail: admin.email,
-          adminName: admin.name,
-        },
+    if (admin) {
+      const { id, state, district, name, zone } = saved
+      await tx.user.update({
+        where: { id: admin.id }, data: { metadata: { ...metadataObject(admin.metadata), assignedRegion: { id, state, district, name, zone } } },
       })
-      .catch(() => {})
-  } else {
-    // Unassign
-    region.assignedAdminId = null
-    region.assignedAdminName = null
-    region.assignedAdminEmail = null
-    region.assignedAdminPhone = null
-    region.assignedAt = null
+      // An unassigned shelter in the selected region can take the new assignment.
+      await tx.gosala.updateMany({
+        where: { adminId: null, adminEmail: null, region: { equals: name, mode: "insensitive" } },
+        data: { adminId: admin.id, adminEmail: admin.email, adminName: admin.name },
+      })
+    }
+    return saved
   }
-
-  persistCustomRegions()
-  return region
+  return transaction ? apply(transaction) : runLedgerTx(apply)
 }
 
 /**
@@ -458,7 +292,7 @@ export async function assignRegionAdmin(
 export async function getAllOperationalAdmins(): Promise<
   OperationalAdminSummary[]
 > {
-  const [users, allGosalas, allBookings, allRegions] = await Promise.all([
+  const [users, allGosalas, allBookings, allRegions, payoutAccounts] = await Promise.all([
     prisma.user.findMany({
       where: { role: "OPERATIONS_ADMIN" },
       include: {
@@ -481,10 +315,15 @@ export async function getAllOperationalAdmins(): Promise<
       })
       .catch(() => []),
     getAllOperationalRegions(),
+    prisma.payoutAccount.findMany({
+      where: { isActive: true, usableFrom: { lte: new Date() } },
+      select: { userId: true, holderName: true, accountLast4: true },
+      orderBy: { createdAt: "desc" },
+    }),
   ])
 
   return users.map((u) => {
-    const meta = getUserMeta(u.email || u.id)
+    const meta = metadataObject(u.metadata)
 
     // Collect all Gaushalas governed by this operational admin
     const userEmail = (u.email || "").toLowerCase().trim()
@@ -523,17 +362,14 @@ export async function getAllOperationalAdmins(): Promise<
       assignedRegion = allRegions.find((r) => r.id === meta.assignedRegion?.id)
     }
 
-    const defaultBank: OperationalAdminBankDetails = {
-      accountHolder: u.name,
-      bankName: "State Bank of India",
-      accountNumber: "••••••••4819",
-      ifscCode: "SBIN0001042",
-      upiId: `${(u.email || "admin").split("@")[0]}@sbi`,
-      branchName: "Regional Operations Branch",
+    const payout = payoutAccounts.find((account) => account.userId === u.id)
+    const bankDetails = payout ? {
+      accountHolder: payout.holderName,
+      bankName: "Wallet payout account",
+      accountNumber: payout.accountLast4 ? `****${payout.accountLast4}` : "",
+      ifscCode: "",
       isVerified: true,
-    }
-
-    const bankDetails = meta.bankDetails || defaultBank
+    } : undefined
 
     return {
       id: u.id,
@@ -610,39 +446,18 @@ export async function createOperationalAdmin(
   )
 
   const userId = session.user.id
-  const userEmail = session.user.email
-
-  // Save admin metadata & bank details
-  const bankDetails: OperationalAdminBankDetails = {
-    accountHolder: payload.bankDetails?.accountHolder || payload.name,
-    bankName: payload.bankDetails?.bankName || "State Bank of India",
-    accountNumber:
-      payload.bankDetails?.accountNumber || `9102${Math.floor(10000000 + Math.random() * 90000000)}`,
-    ifscCode: (payload.bankDetails?.ifscCode || "SBIN0001042").toUpperCase(),
-    upiId:
-      payload.bankDetails?.upiId ||
-      `${userEmail.split("@")[0]}@okhdfcbank`,
-    branchName: payload.bankDetails?.branchName || "Regional Central Hub",
-    isVerified: true,
-  }
-
-  saveUserMeta(userEmail, {
-    bankDetails,
-    adminData: {
-      adminId: session.user.uniqueId || `GMA-OPS-${userId.slice(0, 4)}`,
-      designation: payload.designation || "Regional Operations Officer",
-      department: payload.department || "Regional Gaushala Operations Hub",
-      authorityLevel: "OPERATIONS_ADMIN",
-    },
-  })
-  saveUserMeta(userId, {
-    bankDetails,
-    adminData: {
-      adminId: session.user.uniqueId || `GMA-OPS-${userId.slice(0, 4)}`,
-      designation: payload.designation || "Regional Operations Officer",
-      department: payload.department || "Regional Gaushala Operations Hub",
-      authorityLevel: "OPERATIONS_ADMIN",
-    },
+  const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } })
+  await prisma.user.update({
+    where: { id: userId },
+    data: { metadata: {
+      ...metadataObject(user.metadata),
+      adminData: {
+        adminId: session.user.uniqueId,
+        designation: payload.designation || "Regional Operations Officer",
+        department: payload.department || "Regional Gaushala Operations Hub",
+        authorityLevel: "OPERATIONS_ADMIN",
+      },
+    } },
   })
 
   // If a region was selected, assign it immediately
@@ -663,7 +478,6 @@ export async function createOperationalAdmin(
     assignedRegion,
     assignedRegionId: assignedRegion?.id || null,
     assignedRegionName: assignedRegion?.name || null,
-    bankDetails,
     assignedGosalaNames: [],
     assignedGosalaCount: 0,
     assignedManagerCount: 0,
@@ -693,164 +507,70 @@ export async function executeDataMigration(
   operator?: any,
 ): Promise<{ ok: boolean; certificate: DataMigrationRecord }> {
   const { sourceAdminId, targetAdminId } = payload
-
-  if (!sourceAdminId || !targetAdminId) {
-    throw new Error("Both source and target Operational Admins are required for migration.")
+  if (!sourceAdminId || !targetAdminId || sourceAdminId === targetAdminId) {
+    throw new Error("Choose two different Operations Admins")
   }
-  if (sourceAdminId === targetAdminId) {
-    throw new Error("Cannot migrate data to the same Operational Admin. Source and target must be distinct.")
-  }
-
-  const [sourceAdmin, targetAdmin] = await Promise.all([
-    prisma.user.findUnique({ where: { id: sourceAdminId } }),
-    prisma.user.findUnique({ where: { id: targetAdminId } }),
-  ])
-
-  if (!sourceAdmin) {
-    throw new Error(`Source Operational Admin (${sourceAdminId}) not found`)
-  }
-  if (!targetAdmin) {
-    throw new Error(`Target Operational Admin (${targetAdminId}) not found`)
-  }
-  if (!targetAdmin.isActive) {
-    throw new Error("Target Operational Admin must be active to accept data migration.")
-  }
-
-  const sourceEmail = (sourceAdmin.email || "").toLowerCase().trim()
-  const targetEmail = (targetAdmin.email || "").toLowerCase().trim()
-
-  // 1. Identify all Gaushalas governed by Source Admin
-  const allGosalas = await prisma.gosala.findMany()
-  const transferredGosalaNames: string[] = []
-
-  for (const g of allGosalas) {
-    const meta = (g.metadata && typeof g.metadata === "object") ? (g.metadata as any) : getGosalaMeta(g.id, g.name)
-    const govEmail = (g.adminEmail || meta.governingAdminEmail || meta.adminEmail || "").toLowerCase().trim()
-    const isGoverned = (g.adminId && g.adminId === sourceAdmin.id) || (govEmail && govEmail === sourceEmail)
-
-    if (isGoverned) {
-      transferredGosalaNames.push(g.name)
-      await prisma.gosala.update({
-        where: { id: g.id },
+  return runLedgerTx(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM users WHERE id IN (${sourceAdminId}, ${targetAdminId}) ORDER BY id FOR UPDATE`
+    const [source, target] = await Promise.all([
+      tx.user.findUnique({ where: { id: sourceAdminId } }),
+      tx.user.findUnique({ where: { id: targetAdminId } }),
+    ])
+    if (source?.role !== "OPERATIONS_ADMIN" || target?.role !== "OPERATIONS_ADMIN" || !target.isActive) {
+      throw new Error("Choose a valid source and an active Operations Admin as the target")
+    }
+    const sourceRegion = (await getAllOperationalRegions(tx)).find((row) => row.assignedAdminId === source.id)
+    const transferRegion = payload.transferRegion !== false && Boolean(sourceRegion)
+    const gosalas = await tx.gosala.findMany({
+      where: { OR: [{ adminId: source.id }, { adminId: null, adminEmail: { equals: source.email, mode: "insensitive" } }] },
+    })
+    if (!gosalas.length && !transferRegion) throw new Error("The source admin has no portfolio to transfer")
+    for (const gosala of gosalas) {
+      const meta = metadataObject(gosala.metadata)
+      const acting = meta.isActingManager && (!meta.managerId || meta.managerId === source.id)
+      await tx.gosala.update({
+        where: { id: gosala.id, updatedAt: gosala.updatedAt },
         data: {
-          adminId: targetAdmin.id,
-          adminEmail: targetAdmin.email,
-          adminName: targetAdmin.name,
+          adminId: target.id, adminEmail: target.email, adminName: target.name,
+          metadata: {
+            ...meta, adminId: target.id, adminName: target.name, adminEmail: target.email,
+            governingAdminName: target.name, governingAdminEmail: target.email, governingAdminRole: "admin",
+            ...(acting ? { managerId: target.id, managerName: `${target.name} (Acting Manager)` } : {}),
+          },
         },
       })
-      saveGosalaMeta(g.id, {
-        governingAdminEmail: targetAdmin.email,
-        governingAdminName: targetAdmin.name,
-        adminId: targetAdmin.id,
-      })
-      saveGosalaMeta(g.name, {
-        governingAdminEmail: targetAdmin.email,
-        governingAdminName: targetAdmin.name,
-        adminId: targetAdmin.id,
-      })
     }
-  }
+    const gosalaIds = gosalas.map((row) => row.id)
+    const [transferredManagersCount, transferredBookingsCount, payout] = await Promise.all([
+      tx.gosalaManagerAssignment.count({ where: { gosalaId: { in: gosalaIds } } }),
+      tx.booking.count({ where: { gosalaId: { in: gosalaIds } } }),
+      tx.payoutAccount.findFirst({ where: { userId: target.id, isActive: true, usableFrom: { lte: new Date() } } }),
+    ])
+    if (transferRegion && sourceRegion) await assignRegionAdmin(sourceRegion.id, target.id, tx)
+    const sourceDeactivated = payload.deactivateSource !== false
+    if (sourceDeactivated) await tx.user.update({ where: { id: source.id }, data: { isActive: false } })
 
-  // 2. Reassign managers under those Gaushalas
-  let transferredManagersCount = 0
-  const managerAssignments = await prisma.gosalaManagerAssignment.findMany({
-    include: { gosala: true },
+    const certificate: DataMigrationRecord = {
+      id: `MIG-${crypto.randomUUID()}`, timestamp: new Date().toISOString(),
+      sourceAdminId: source.id, sourceAdminName: source.name, sourceAdminEmail: source.email,
+      targetAdminId: target.id, targetAdminName: target.name, targetAdminEmail: target.email,
+      ...(transferRegion && sourceRegion ? { regionId: sourceRegion.id } : {}),
+      regionName: transferRegion && sourceRegion ? sourceRegion.name : "Gaushala portfolio",
+      transferredGosalas: gosalas.map((row) => row.name),
+      transferredManagersCount, transferredBookingsCount, sourceDeactivated,
+      bankingHandoverStatus: payout ? "COMPLETED" : "PENDING_VERIFICATION",
+      targetBankDetailsSummary: payout?.accountLast4 ? `Account ending in ${payout.accountLast4}` : payout ? "Wallet payout account" : "Wallet payout account pending",
+      operatorRole: operator?.role || "super_admin", operatorName: operator?.name || "Super Admin",
+      notes: payload.notes,
+    }
+    await tx.operationalMigrationRecord.create({ data: { id: certificate.id, data: JSON.parse(JSON.stringify(certificate)) } })
+    return { ok: true, certificate }
   })
-  for (const ma of managerAssignments) {
-    if (transferredGosalaNames.includes(ma.gosala.name)) {
-      transferredManagersCount += 1
-    }
-  }
-
-  // 3. Update active/pending bookings
-  let transferredBookingsCount = 0
-  const bookings = await prisma.booking.findMany()
-  for (const b of bookings) {
-    if (transferredGosalaNames.includes(b.gosalaName)) {
-      transferredBookingsCount += 1
-      await prisma.booking
-        .update({
-          where: { id: b.id },
-          data: {
-            adminRemark: `[MIGRATION] Portfolio transferred to ${targetAdmin.name} (${targetAdmin.email}) on ${new Date().toLocaleDateString()}`,
-          },
-        })
-        .catch(() => {})
-    }
-  }
-
-  // 4. Transfer Region Assignment
-  let regionName = "Transferred Regional Territory"
-  let regionId: string | undefined
-  if (payload.transferRegion !== false) {
-    const allRegions = await getAllOperationalRegions()
-    const sourceRegion = allRegions.find((r) => r.assignedAdminId === sourceAdmin.id)
-    if (sourceRegion) {
-      regionName = sourceRegion.name
-      regionId = sourceRegion.id
-      await assignRegionAdmin(sourceRegion.id, targetAdmin.id)
-    }
-  }
-
-  // 5. Update Banking Details if provided
-  if (payload.targetBankDetails) {
-    saveUserMeta(targetAdmin.email, { bankDetails: payload.targetBankDetails })
-    saveUserMeta(targetAdmin.id, { bankDetails: payload.targetBankDetails })
-  }
-
-  // 6. Deactivate Source Admin if requested
-  const shouldDeactivate = payload.deactivateSource !== false
-  if (shouldDeactivate) {
-    await prisma.user.update({
-      where: { id: sourceAdmin.id },
-      data: { isActive: false },
-    })
-  }
-
-  // Clear source admin's active region
-  saveUserMeta(sourceAdmin.email, { assignedRegion: undefined })
-  saveUserMeta(sourceAdmin.id, { assignedRegion: undefined })
-
-  // 7. Generate Migration Certificate
-  const certId = `MIG-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`
-  const targetMeta = getUserMeta(targetAdmin.email || targetAdmin.id)
-  const targetBank = targetMeta.bankDetails || payload.targetBankDetails
-
-  const certificate: DataMigrationRecord = {
-    id: certId,
-    timestamp: new Date().toISOString(),
-    sourceAdminId: sourceAdmin.id,
-    sourceAdminName: sourceAdmin.name,
-    sourceAdminEmail: sourceAdmin.email,
-    targetAdminId: targetAdmin.id,
-    targetAdminName: targetAdmin.name,
-    targetAdminEmail: targetAdmin.email,
-    regionId,
-    regionName,
-    transferredGosalas: transferredGosalaNames,
-    transferredManagersCount: Math.max(transferredManagersCount, transferredGosalaNames.length),
-    transferredBookingsCount,
-    sourceDeactivated: shouldDeactivate,
-    bankingHandoverStatus: "COMPLETED",
-    targetBankDetailsSummary: targetBank
-      ? `${targetBank.bankName} - A/C ••••${(targetBank.accountNumber || "").slice(-4)} (${targetBank.ifscCode})`
-      : "Default Verified Settlement Account",
-    operatorRole: operator?.role || "SUPER_ADMIN",
-    operatorName: operator?.name || "The Captain (Super Admin)",
-    notes: payload.notes || "Official administrative portfolio handover & banking separation execution.",
-  }
-
-  // Append to migration history
-  const history = loadMigrationHistory()
-  history.unshift(certificate)
-  saveMigrationHistory(history)
-
-  return { ok: true, certificate }
 }
 
-/**
- * Returns migration audit certificates history
- */
-export function getMigrationHistory(): DataMigrationRecord[] {
-  return loadMigrationHistory()
+export async function getMigrationHistory(): Promise<DataMigrationRecord[]> {
+  const rows = await prisma.operationalMigrationRecord.findMany({ orderBy: { createdAt: "desc" } })
+  const ids = new Set(rows.map((row) => row.id))
+  const legacy = readLegacyFile<DataMigrationRecord>(MIGRATION_HISTORY_FILE).filter((row) => !ids.has(row.id))
+  return [...rows.map((row) => row.data as unknown as DataMigrationRecord), ...legacy]
 }

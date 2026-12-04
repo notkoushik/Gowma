@@ -66,7 +66,7 @@ export default function ManagerDevotees({
   const [devoteeAddress, setDevoteeAddress] = useState("")
   const [devoteeCity, setDevoteeCity] = useState("Hyderabad")
   const [devoteeGotra, setDevoteeGotra] = useState("Kashyapa")
-  const [devoteePassword, setDevoteePassword] = useState("Devotee@2025")
+  const [devoteePassword, setDevoteePassword] = useState("")
   const [showDevoteePassword, setShowDevoteePassword] = useState(true)
 
   // Driver form state
@@ -82,7 +82,7 @@ export default function ManagerDevotees({
   const [customVanModel, setCustomVanModel] = useState("")
   const [driverLicenseNo, setDriverLicenseNo] = useState("DL-")
   const [driverGosalaBase, setDriverGosalaBase] = useState(currentGosalaName)
-  const [driverPassword, setDriverPassword] = useState("Pilot@2025")
+  const [driverPassword, setDriverPassword] = useState("")
   const [showDriverPassword, setShowDriverPassword] = useState(true)
 
   // Revealed password toggle map for card items
@@ -97,9 +97,10 @@ export default function ManagerDevotees({
 
   const generateRandomPassword = (prefix: "Devotee" | "Pilot" = "Devotee") => {
     const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+    const random = crypto.getRandomValues(new Uint8Array(8))
     let code = ""
-    for (let i = 0; i < 5; i++) {
-      code += chars.charAt(Math.floor(Math.random() * chars.length))
+    for (const value of random) {
+      code += chars[value % chars.length]
     }
     return `${prefix}@${code}`
   }
@@ -508,9 +509,7 @@ export default function ManagerDevotees({
               Boolean(user.driverData)
 
             const isRevealed = Boolean(revealedPasswords[user.id])
-            const pwd =
-              (user as any).password ||
-              (isDriver ? "gomaa-driver" : "gomaa-secure")
+            const pwd = (user as any).password || ""
 
             // Devotee specifics
             const gotra = user.customerData?.gotra || "Kashyapa"
@@ -616,8 +615,8 @@ export default function ManagerDevotees({
                     )}
                   </div>
 
-                  {/* Password Display Strip */}
-                  <div className="mt-3 p-2 bg-paper rounded border border-line flex items-center justify-between text-[11.5px]">
+                  {/* Existing account passwords are intentionally not retrievable. */}
+                  {pwd ? <div className="mt-3 p-2 bg-paper rounded border border-line flex items-center justify-between text-[11.5px]">
                     <div className="flex items-center gap-1.5 font-mono text-ink">
                       <Lock
                         size={12}
@@ -650,11 +649,12 @@ export default function ManagerDevotees({
                         <Copy size={13} />
                       </button>
                     </div>
-                  </div>
+                  </div> : <div className="mt-3 p-2 bg-paper rounded border border-line text-[11px] text-ink-faint">Passwords are not stored or retrievable. Use password reset to regain access.</div>}
                 </div>
 
                 {/* Footer Action Buttons */}
                 <div className="pt-2 border-t border-line flex items-center justify-between gap-2">
+                  {pwd ? <>
                   <a
                     href={getWhatsAppShareUrl({
                       name: user.name,
@@ -700,6 +700,10 @@ export default function ManagerDevotees({
                     <Copy size={13} />
                     <span>Copy</span>
                   </button>
+                  </> : <button type="button" onClick={() => notify("For security, existing passwords cannot be shared. Ask the user to reset their password.", "info")} className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded border border-line bg-card text-ink-soft text-[11.5px] font-medium">
+                    <Lock size={13} />
+                    <span>Password reset required</span>
+                  </button>}
                 </div>
               </div>
             )

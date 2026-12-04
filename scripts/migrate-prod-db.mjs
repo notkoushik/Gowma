@@ -1,70 +1,148 @@
-import { PrismaClient } from "@prisma/client"
+import { existsSync } from "node:fs"
+import { readdir } from "node:fs/promises"
+import { loadEnvFile } from "node:process"
+import { fileURLToPath } from "node:url"
+import { Prisma, PrismaClient } from "@prisma/client"
 
-const prodUrl =
-  "postgres://9e3ba52f1cf3469404f1a554940c8e3d181816ea43224801993180f6d3e222ad:sk_I3vvEHR1FOCS8K7Gl3DyE@db.prisma.io:5432/postgres?sslmode=require"
-
-const prisma = new PrismaClient({
-  datasources: { db: { url: prodUrl } },
-})
-
-async function main() {
-  console.log("Connecting to production db.prisma.io database...")
-
-  // Add missing columns to bookings
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "bookings" ADD COLUMN IF NOT EXISTS "walletTxId" TEXT;',
-  )
-  console.log('✓ Added "walletTxId" to "bookings"')
-
-  // Also check if any other columns from prisma/schema.prisma are missing on gosalas or bookings
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "baseCowPrice" INTEGER DEFAULT 3500;',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "baseBullPrice" INTEGER DEFAULT 4000;',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "baseCalfPrice" INTEGER DEFAULT 2500;',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "baseBuffaloPrice" INTEGER DEFAULT 3800;',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "basePairPrice" INTEGER DEFAULT 4800;',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "partnershipTier" TEXT DEFAULT \'STANDARD\';',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "commissionType" TEXT DEFAULT \'PERCENTAGE\';',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "commissionValue" DOUBLE PRECISION;',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "taxTreatment" TEXT DEFAULT \'STANDARD_GST\';',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "customTaxPct" DOUBLE PRECISION;',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "bufferMinutes" INTEGER DEFAULT 30;',
-  )
-  await prisma.$executeRawUnsafe(
-    'ALTER TABLE "gosalas" ADD COLUMN IF NOT EXISTS "partnershipNotes" TEXT;',
-  )
-  console.log('✓ Verified all sanctuary economics columns on "gosalas"')
-
-  const columns = await prisma.$queryRawUnsafe(
-    "SELECT column_name FROM information_schema.columns WHERE table_name = 'bookings' AND column_name = 'walletTxId'",
-  )
-  console.log("Columns verified in production:", columns)
+// This command audits the database. Use tracked Prisma migrations for schema changes.
+const envFile = fileURLToPath(new URL("../.env", import.meta.url))
+if (!process.env.ANALYSIS_DATABASE_URL && existsSync(envFile)) {
+  loadEnvFile(envFile)
 }
 
-main()
-  .catch((err) => {
-    console.error("Migration error:", err)
-  })
-  .finally(async () => {
-    await prisma.$disconnect()
-  })
+const analysisUrl = process.env.ANALYSIS_DATABASE_URL
+if (!analysisUrl) {
+  console.error(
+    "Set ANALYSIS_DATABASE_URL in the environment or the ignored .env file.",
+  )
+  process.exit(2)
+}
+
+const prisma = new PrismaClient({ datasourceUrl: analysisUrl })
+
+try {
+  const migrations = await readdir(
+    new URL("../prisma/migrations/", import.meta.url),
+    {
+      withFileTypes: true,
+    },
+  )
+  const { tables, history, integrity } = await prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`
+      await tx.$executeRaw`SET LOCAL statement_timeout = '10s'`
+      const columns = await tx.$queryRaw`
+        SELECT table_name AS "table", column_name AS "column"
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+      `
+      const tables = new Map()
+      for (const { table, column } of columns) {
+        if (!tables.has(table)) tables.set(table, new Set())
+        tables.get(table).add(column)
+      }
+
+      const history = tables.has("_prisma_migrations")
+        ? await tx.$queryRaw`
+            SELECT migration_name AS "name", finished_at IS NOT NULL AS "applied"
+            FROM "_prisma_migrations"
+            WHERE rolled_back_at IS NULL
+          `
+        : null
+
+      const dataCheckColumns = [
+        ["users", "metadata"],
+        ["gosalas", "metadata"],
+        ["wallets", "balancePaise"],
+        ["bookings", "walletTxId"],
+        ["wallet_transactions", "id"],
+      ]
+      const canCheckData = dataCheckColumns.every(([table, column]) =>
+        tables.get(table)?.has(column),
+      )
+      const [integrity] = canCheckData
+        ? await tx.$queryRaw`
+            SELECT
+              (SELECT count(*) FROM "users"
+               WHERE jsonb_typeof("metadata") = 'object' AND "metadata" ? 'password')
+                AS "Users with a password field in metadata",
+              (SELECT count(*) FROM "gosalas"
+               WHERE jsonb_typeof("metadata") = 'object'
+                 AND "metadata" ?| ARRAY['newManager', 'password', 'metadata'])
+                AS "Gaushalas with legacy manager provisioning metadata",
+              (SELECT count(*) FROM "wallets" WHERE "balancePaise" < 0)
+                AS "Wallets with a negative balance",
+              (SELECT count(*) FROM "bookings" AS b
+               WHERE b."walletTxId" IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM "wallet_transactions" AS t WHERE t."id" = b."walletTxId"
+               )) AS "Bookings with a missing wallet transaction"
+          `
+        : []
+      return { tables, history, integrity }
+    },
+    { timeout: 30_000 },
+  )
+
+  console.log("Connected to PostgreSQL in a read-only transaction.")
+  const issues = []
+  for (const model of Prisma.dmmf.datamodel.models) {
+    const table = model.dbName ?? model.name
+    const columns = tables.get(table)
+    if (!columns) {
+      issues.push(`Missing table: ${table}`)
+      continue
+    }
+    const missing = model.fields
+      .filter((field) => field.kind === "scalar" || field.kind === "enum")
+      .map((field) => field.dbName ?? field.name)
+      .filter((column) => !columns.has(column))
+    if (missing.length)
+      issues.push(`Missing columns on ${table}: ${missing.join(", ")}`)
+  }
+
+  if (!history) {
+    issues.push(
+      "Prisma migration history is missing. Baseline the existing schema before deploying.",
+    )
+  } else {
+    const applied = new Set(
+      history.filter((migration) => migration.applied).map(({ name }) => name),
+    )
+    const pending = migrations
+      .filter((entry) => entry.isDirectory() && !applied.has(entry.name))
+      .map((entry) => entry.name)
+    const unfinished = history.filter((migration) => !migration.applied).length
+    if (pending.length)
+      issues.push(`Unapplied migrations: ${pending.join(", ")}`)
+    if (unfinished) issues.push(`Unfinished migration records: ${unfinished}`)
+  }
+
+  if (!integrity)
+    issues.push(
+      "Data checks require the missing application tables and columns.",
+    )
+  let hasDataIssues = false
+  for (const [check, count] of Object.entries(integrity ?? {})) {
+    console.log(`${check}: ${count}`)
+    if (count > 0n) hasDataIssues = true
+  }
+
+  if (issues.length) {
+    console.error("Schema and migration issues:")
+    for (const issue of issues) console.error(`- ${issue}`)
+  }
+  if (hasDataIssues)
+    console.error("One or more data checks found affected records.")
+  if (issues.length || hasDataIssues) process.exitCode = 1
+  else console.log("All database checks passed.")
+} catch (error) {
+  const code = error.code ?? error.errorCode
+  console.error(
+    `Database checks could not finish${
+      /^P\d{4}$/.test(code) ? ` (${code})` : ""
+    }.`,
+  )
+  process.exitCode = 2
+} finally {
+  await prisma.$disconnect()
+}

@@ -7,6 +7,8 @@ export const pricing = {
   taxPct: 12,
 }
 
+import type { GosalaOfferingItem } from "./gosalas"
+
 export type Gosala = {
   id: string
   name: string
@@ -17,6 +19,10 @@ export type Gosala = {
   photo: string
   lat?: number
   lng?: number
+  latitude?: number
+  longitude?: number
+  region?: string
+  items?: GosalaOfferingItem[]
   taxTreatment?: string
   customTaxPct?: number
   commissionType?: string
@@ -57,7 +63,7 @@ export type GosalaDetail = Gosala & {
   bullCount: number
   areaAcres: number
   serviceHours: string
-  certifications: { label: string issuer: string }[]
+  certifications: { label: string; issuer: string }[]
   animalCare: {
     feedSchedule: string
     feedType: string

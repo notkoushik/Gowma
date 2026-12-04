@@ -114,7 +114,9 @@ export type SplitPolicyView = {
     gosalaId: string
     gosalaName: string
     managerPct: number
-    adminPct: number
+    adminPct: number | null
+    platformPct: number | null
+    platformFixedRupees: number | null
     isDefault: boolean
   }[]
   requests: {
@@ -139,7 +141,7 @@ export type Treasury = {
   withdrawalHoldRupees: number
   platformPct: number
   delayDays: number
-  byStatus: { status: SettlementStatus count: number grossRupees: number }[]
+  byStatus: { status: SettlementStatus; count: number; grossRupees: number }[]
   payoutMode: "SANDBOX" | "RAZORPAYX"
   payoutModeNote: string
 }
@@ -188,7 +190,7 @@ export const walletApi = {
     otp: string
     idempotencyKey: string
   }) =>
-    post<{ withdrawal: Withdrawal replay: boolean }>("/api/withdrawals", data),
+    post<{ withdrawal: Withdrawal; replay: boolean }>("/api/withdrawals", data),
 
   splitPolicy: () => call<SplitPolicyView & { ok: true }>("/api/split-policy"),
   requestSplit: (gosalaId: string, managerPct: number, reason: string) =>
@@ -204,7 +206,7 @@ export const walletApi = {
       `/api/superadmin/settlements${status ? `?status=${status}` : ""}`,
     ),
   approve: (ids: string[]) =>
-    post<{ released: string[] failed: { id: string error: string }[] }>(
+    post<{ released: string[]; failed: { id: string; error: string }[] }>(
       "/api/superadmin/settlements/approve",
       { ids },
     ),
@@ -213,7 +215,7 @@ export const walletApi = {
   refund: (id: string, note: string) =>
     post(`/api/superadmin/settlements/${id}/refund`, { note }),
   backfill: () =>
-    post<{ scanned: number created: number }>(
+    post<{ scanned: number; created: number }>(
       "/api/superadmin/settlements/backfill",
     ),
   setPlatformPct: (platformPct: number) =>

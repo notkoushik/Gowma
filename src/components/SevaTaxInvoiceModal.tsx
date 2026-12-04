@@ -627,19 +627,11 @@ export default function SevaTaxInvoiceModal({
               </div>
             </div>
 
-            {/* Handover OTP Box */}
             <div className="sm:border-l sm:border-emerald-200 print:border-stone-300 sm:pl-3 space-y-0.5">
               <div className="font-mono text-[10px] uppercase tracking-wider text-emerald-800 font-bold flex items-center gap-1">
-                <Lock size={12} className="text-emerald-700" /> Sacred Altar Handover OTP
+                <Lock size={12} className="text-emerald-700" /> Handover verification
               </div>
-              <div className="flex items-center gap-2.5">
-                <span className="font-mono text-[18px] sm:text-[20px] print:text-[16px] font-black tracking-widest text-emerald-900 bg-white px-2.5 py-0.5 rounded border border-emerald-300 print:border-stone-400 shadow-2xs">
-                  {booking.handoverOtp || "4819"}
-                </span>
-                <span className="text-[10.5px] print:text-[9px] text-emerald-800/90 leading-tight">
-                  Share this 4-digit OTP with the Transit Pilot only after the holy cow reaches your altar.
-                </span>
-              </div>
+              <div className="text-[10.5px] print:text-[9px] text-emerald-800/90">The devotee provides the code at handover.</div>
             </div>
           </div>
 

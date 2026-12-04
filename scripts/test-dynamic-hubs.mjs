@@ -1,10 +1,10 @@
 import { TestHarness } from "./test-harness.mjs"
 import { handleApiRequest } from "../server/router.ts"
-import fs from "node:fs"
-import path from "node:path"
+import { prisma } from "../server/prisma.ts"
 
 async function runDynamicHubsSuite() {
   const harness = new TestHarness("Dynamic Operational Hubs & Geocoding Suite")
+  let createdHubId
   console.log("================================================================================")
   console.log("   GOMAA DYNAMIC OPERATIONAL HUBS & PAN-INDIA LOCATION REGISTRATION QA SUITE   ")
   console.log("================================================================================")
@@ -85,7 +85,7 @@ async function runDynamicHubsSuite() {
     harness.assert(invalidCoordsRes?.status === 400, "Out-of-bounds coordinates rejected with HTTP 400")
 
     // 6. Test Successful Dynamic Hub Creation by Super Admin
-    console.log("\n[TEST 6] Testing Dynamic Hub Creation & Database/File Persistence...")
+    console.log("\n[TEST 6] Testing Dynamic Hub Creation & Database Persistence...")
     const uniqueCity = `Tirupati_${harness.testRunId}`
     const uniqueHubName = `Sri Venkateswara Alipiri Foothills Sanctuary ${harness.testRunId}`
     const createRes = await handleApiRequest(
@@ -106,6 +106,7 @@ async function runDynamicHubsSuite() {
     harness.assert(createRes?.status === 201, "POST /api/hubs creates new hub with HTTP 201 Created")
     harness.assert(createRes?.body?.ok === true, "Response ok is true")
     const createdHub = createRes?.body?.hub
+    createdHubId = createdHub?.id
     harness.assert(!!createdHub?.id, `Created hub ID: ${createdHub?.id}`)
     harness.assert(createdHub?.city === uniqueCity, "Created hub city matches payload")
     harness.assert(createdHub?.name === uniqueHubName, "Created hub name matches payload")
@@ -125,18 +126,8 @@ async function runDynamicHubsSuite() {
     // Teardown ephemeral users
     await harness.teardown()
 
-    // Clean up test custom hub from custom_hubs.json
-    try {
-      const customHubsFile = path.resolve(process.cwd(), "server/data/custom_hubs.json")
-      if (fs.existsSync(customHubsFile)) {
-        const raw = fs.readFileSync(customHubsFile, "utf-8")
-        const parsed = JSON.parse(raw)
-        if (Array.isArray(parsed)) {
-          const cleaned = parsed.filter((h) => !h.city?.includes(harness.testRunId) && !h.name?.includes(harness.testRunId))
-          fs.writeFileSync(customHubsFile, JSON.stringify(cleaned, null, 2), "utf-8")
-        }
-      }
-    } catch {}
+    if (createdHubId) await prisma.operationalHubRecord.delete({ where: { id: createdHubId } })
+    await prisma.$disconnect()
   }
 
   console.log("\n================================================================================")
