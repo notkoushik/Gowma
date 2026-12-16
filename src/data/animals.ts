@@ -282,3 +282,17 @@ export const TEMPERAMENT_PRESETS = [
   "Gentle & Quiet (Prefers Soft Bells & Ghee Diya)",
   "Playful & Affectionate Young Calf",
 ]
+
+const DEFAULT_ANIMAL_PHOTO =
+  "https://images.unsplash.com/photo-1546722228-7baeca4bd0b3?w=800&h=600&fit=crop&auto=format"
+
+export function getAnimalPhoto(animal?: {
+  photo?: string | null
+  photos?: (string | null)[] | null
+}): string {
+  const fromArray = animal?.photos?.find((p) => typeof p === "string" && p.trim().length > 0)
+  if (typeof animal?.photo === "string" && animal.photo.trim().length > 0) {
+    return animal.photo
+  }
+  return fromArray || DEFAULT_ANIMAL_PHOTO
+}

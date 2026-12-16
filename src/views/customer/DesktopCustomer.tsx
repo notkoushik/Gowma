@@ -25,7 +25,7 @@ import {
   FileText,
 } from "lucide-react"
 import SevaTaxInvoiceModal from "../../components/SevaTaxInvoiceModal"
-import { type Animal } from "../../data/animals"
+import { getAnimalPhoto, type Animal } from "../../data/animals"
 import { pricing, type Gosala } from "../../data/customer"
 import { inr } from "../../data/mock"
 import { tripStages } from "../../data/driver"
@@ -724,7 +724,7 @@ export default function DesktopCustomer({
                     >
                       <div className="h-48 bg-paper-deep overflow-hidden relative">
                         <img
-                          src={a.photo}
+                          src={getAnimalPhoto(a)}
                           alt={a.name}
                           className="h-full w-full object-cover group-hover:scale-[1.04] transition-transform duration-500"
                         />
@@ -967,7 +967,7 @@ function DetailView({
                 <div className="font-mono text-[9px] uppercase tracking-wider text-ink-faint mt-2">
                   {l}
                 </div>
-                <div className="text-[14px] text-ink mt-0.5 tabular">{v}</div>
+                <div className="text-[14px] text-ink mt-0.5 tabular">{v || "Not recorded"}</div>
               </div>
             ))}
           </div>
@@ -1361,9 +1361,9 @@ function ProfileView({ onOpenEditProfile }: { onOpenEditProfile: () => void }) {
                 Devotee Verification & Altar Setup Dossier
               </div>
               <div className="text-[12px] text-ink-faint mt-0.5">
-                Gotra: {customerProfile?.customerData?.gotra || "Kashyapa"} ·
+                Gotra: {customerProfile?.customerData?.gotra || "Not specified"} ·
                 Aadhaar:{" "}
-                {customerProfile?.customerData?.aadhaarNumber || "•••• 4912"}
+                {customerProfile?.customerData?.aadhaarNumber || "Not linked"}
               </div>
             </div>
           </div>
@@ -1381,7 +1381,7 @@ function ProfileView({ onOpenEditProfile }: { onOpenEditProfile: () => void }) {
               <div>
                 <div className="text-[11px] text-ink-faint">Devotee Gotra</div>
                 <div className="font-medium text-ink mt-0.5">
-                  {customerProfile?.customerData?.gotra || "Kashyapa"}
+                  {customerProfile?.customerData?.gotra || "Not specified"}
                 </div>
               </div>
               <div>
@@ -1390,7 +1390,7 @@ function ProfileView({ onOpenEditProfile }: { onOpenEditProfile: () => void }) {
                 </div>
                 <div className="font-mono font-medium text-ink mt-0.5">
                   {customerProfile?.customerData?.aadhaarNumber ||
-                    "•••• •••• 4912"}
+                    "Not linked"}
                 </div>
               </div>
               <div>
@@ -1399,7 +1399,7 @@ function ProfileView({ onOpenEditProfile }: { onOpenEditProfile: () => void }) {
                 </div>
                 <div className="text-ink mt-0.5">
                   {customerProfile?.customerData?.familyMembers ||
-                    "Ananya (Self), Rajesh (Husband)"}
+                    "Self"}
                 </div>
               </div>
               <div>
@@ -1408,7 +1408,7 @@ function ProfileView({ onOpenEditProfile }: { onOpenEditProfile: () => void }) {
                 </div>
                 <div className="text-ink mt-0.5">
                   {customerProfile?.customerData?.defaultAddress ||
-                    "Flat 402, Aditya Heights, Kondapur, Hyderabad"}
+                    "No default address saved"}
                 </div>
               </div>
             </div>
@@ -1439,7 +1439,7 @@ function ProfileView({ onOpenEditProfile }: { onOpenEditProfile: () => void }) {
                     </div>
                     <div className="text-ink-soft text-[12px] mt-0.5">
                       {customerProfile?.customerData?.defaultAddress ||
-                        "Flat 402, Aditya Heights, Kondapur, Hyderabad"}
+                        "No default address saved"}
                     </div>
                   </div>
                   <span className="text-[10.5px] font-mono bg-forest/10 text-forest border border-forest/20 px-2 py-0.5 rounded">
@@ -1457,10 +1457,10 @@ function ProfileView({ onOpenEditProfile }: { onOpenEditProfile: () => void }) {
               <div className="space-y-2 text-[13px]">
                 <div className="p-3 rounded bg-card border border-line">
                   <div className="font-medium text-ink">
-                    UPI ID (Google Pay / PhonePe)
+                    Razorpay Checkout (UPI / Cards / NetBanking)
                   </div>
                   <div className="font-mono text-ink-soft text-[12px]">
-                    ananya.deshmukh@okhdfcbank
+                    Configured securely at checkout
                   </div>
                   <div className="text-[11px] text-forest mt-1">
                     ✓ Escrow Protection active for cow welfare assurance

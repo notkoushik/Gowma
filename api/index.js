@@ -5,7 +5,7 @@ var isServerless = Boolean(
   process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY || process.env.NODE_ENV === "production"
 );
 if (dbUrl) {
-  const targetLimit = isServerless ? "1" : "5";
+  const targetLimit = isServerless ? "5" : "10";
   const timeout = isServerless ? "30" : "15";
   if (dbUrl.includes("connection_limit=")) {
     dbUrl = dbUrl.replace(/connection_limit=\d+/, `connection_limit=${targetLimit}`);

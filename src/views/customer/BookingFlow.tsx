@@ -26,7 +26,7 @@ import {
   FileText,
 } from "lucide-react"
 import SevaTaxInvoiceModal from "../../components/SevaTaxInvoiceModal"
-import type { Animal, AnimalType } from "../../data/animals"
+import { getAnimalPhoto, type Animal, type AnimalType } from "../../data/animals"
 import { type Gosala } from "../../data/customer"
 import { DEFAULT_GOSALA_OFFERINGS } from "../../data/gosalas"
 import {
@@ -357,8 +357,11 @@ export default function BookingFlow({
     useState<"animal" | "shelter">("animal")
 
   const animalPhotos = useMemo(() => {
-    if (animal.photos && animal.photos.length > 0) return animal.photos
-    return [animal.photo]
+    const valid = (animal.photos || []).filter(
+      (p) => typeof p === "string" && p.trim().length > 0,
+    )
+    if (valid.length > 0) return valid
+    return [getAnimalPhoto(animal)]
   }, [animal])
 
   const shelterPhotos = useMemo(() => {
@@ -368,7 +371,7 @@ export default function BookingFlow({
     if (gosala && gosala.photo) {
       return [gosala.photo]
     }
-    return [animal.photo]
+    return [getAnimalPhoto(animal)]
   }, [gosala, animal])
 
   // Backend certified pricing and availability states
@@ -1767,7 +1770,7 @@ export default function BookingFlow({
                 <div className="flex justify-between">
                   <span className="text-ink-faint">Transit Distance</span>
                   <span className="font-mono text-ink tabular font-medium">
-                    {distanceKm} km
+                    {(backendPricing?.distanceKm ?? distanceKm).toFixed(1)} km
                   </span>
                 </div>
                 <div className="flex justify-between">

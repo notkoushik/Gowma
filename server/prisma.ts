@@ -20,7 +20,7 @@ const isServerless = Boolean(
 )
 
 if (dbUrl) {
-  const targetLimit = isServerless ? "1" : "5"
+  const targetLimit = isServerless ? "5" : "10"
   const timeout = isServerless ? "30" : "15"
 
   if (dbUrl.includes("connection_limit=")) {

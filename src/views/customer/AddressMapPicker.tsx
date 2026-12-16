@@ -110,7 +110,14 @@ export default function AddressMapPicker({
     // Tapping the map drops (or moves) the pin
     m.on("click", (e: L.LeafletMouseEvent) => void place(e.latlng.lat, e.latlng.lng, true))
     map.current = m
+    const resizeTimer = window.setTimeout(() => m.invalidateSize(), 150)
+    const ro = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => m.invalidateSize())
+      : null
+    ro?.observe(mapEl.current)
     return () => {
+      window.clearTimeout(resizeTimer)
+      ro?.disconnect()
       m.remove()
       map.current = null
       marker.current = null
