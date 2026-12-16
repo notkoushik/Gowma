@@ -671,7 +671,7 @@ export default function Login({
               className="mb-5 inline-flex items-center gap-1.5 text-xs font-medium text-ink-faint hover:text-ink transition-colors cursor-pointer"
             >
               <ArrowLeft size={14} />
-              <span>&larr; Back to Home &amp; Cattle Catalog</span>
+              <span>Back to Home &amp; Cattle Catalog</span>
             </button>
           )}
 
@@ -701,7 +701,7 @@ export default function Login({
           </div>
 
           {/* Segmented Auth Navigation: Sign In vs Register as Devotee */}
-          <div className="mt-5 p-1 bg-stone-100 dark:bg-stone-800 rounded-sm grid grid-cols-2 gap-1 text-[12.5px] font-medium border border-stone-200">
+          <div className="mt-5 p-1 bg-stone-100 rounded-sm grid grid-cols-2 gap-1 text-[12.5px] font-medium border border-stone-200">
             <button
               type="button"
               onClick={() => {
