@@ -180,12 +180,8 @@ async function runRegionalGovernanceTestSuite() {
       "Role is strictly bound to OPERATIONS_ADMIN",
     )
     harness.assert(
-      oldAdmin?.bankDetails?.bankName === "State Bank of India",
-      "Banking details persisted: State Bank of India",
-    )
-    harness.assert(
-      oldAdmin?.bankDetails?.ifscCode === "SBIN0001042",
-      "Banking details persisted: IFSC code verified",
+      oldAdmin?.bankDetails === undefined,
+      "Raw onboarding bankDetails are not persisted on user metadata (managed via PayoutAccount)",
     )
     harness.assert(
       oldAdmin?.assignedRegion?.id === createdRegion.id,
@@ -722,6 +718,10 @@ async function runRegionalGovernanceTestSuite() {
     await prisma.user.deleteMany({
       where: { id: { in: [oldAdmin.id, newAdmin.id, opsNorth.id, opsSouth.id, mgrNorth.id, mgrSouth.id] } },
     }).catch(() => {})
+
+    if (harness.failed > 0) {
+      throw new Error(`${harness.failed} assertion(s) failed (${harness.passed} passed)`)
+    }
 
     console.log("\n" + "=".repeat(80))
     console.log("   ALL REGIONAL GOVERNANCE & DATA MIGRATION TESTS PASSED CLEANLY!  ")
